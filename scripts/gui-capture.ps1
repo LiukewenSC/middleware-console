@@ -18,8 +18,11 @@ public static class WinCap
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")]
     public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
 }
 '@
+[WinCap]::SetProcessDPIAware() | Out-Null
 
 $p = Get-Process DBDevCenter -ErrorAction Stop | Select-Object -First 1
 $h = $p.MainWindowHandle
