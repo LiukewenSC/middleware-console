@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Capture only the DB Dev Center main window (PrintWindow), independent of other windows.
+  Capture only the 中间件管理 main window (PrintWindow), independent of other windows.
 #>
 param(
     [string]$Out = "$env:TEMP\dbdev-window.png"
@@ -24,9 +24,9 @@ public static class WinCap
 '@
 [WinCap]::SetProcessDPIAware() | Out-Null
 
-$p = Get-Process DBDevCenter -ErrorAction Stop | Select-Object -First 1
+$p = Get-Process MiddlewareConsole -ErrorAction Stop | Select-Object -First 1
 $h = $p.MainWindowHandle
-if ($h -eq [IntPtr]::Zero) { throw "DB Dev Center has no main window handle" }
+if ($h -eq [IntPtr]::Zero) { throw "中间件管理 has no main window handle" }
 
 $r = New-Object WinCap+RECT
 [WinCap]::GetWindowRect($h, [ref]$r) | Out-Null

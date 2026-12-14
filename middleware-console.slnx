@@ -1,8 +1,8 @@
 <Solution>
   <Folder Name="/src/">
-    <Project Path="src/DBDevCenter/DBDevCenter.csproj" />
+    <Project Path="src/MiddlewareConsole/MiddlewareConsole.csproj" />
   </Folder>
   <Folder Name="/tests/">
-    <Project Path="tests/DBDevCenter.Tests/DBDevCenter.Tests.csproj" />
+    <Project Path="tests/MiddlewareConsole.Tests/MiddlewareConsole.Tests.csproj" />
   </Folder>
 </Solution>

@@ -8,7 +8,7 @@
 
 | 入仓 | 不入仓（本地文件） |
 |---|---|
-| 源代码（`src\`、待建） | `DBDevCenter.exe` 等发布产物 |
+| 源代码（`src\`、待建） | `MiddlewareConsole.exe` 等发布产物 |
 | OpenSpec 规格与 change | `mysql\`、`redis\`、`rabbitmq\`、`erlang\`、`elasticsearch\` 程序目录 |
 | 组件清单 schema、配置模板（文本） | `data\`（各组件真实数据） |
 | 旧实现参照 `legacy\`（脚本与配置样本） | `logs\`、`run\`（PID 与临时启动脚本） |
@@ -23,7 +23,7 @@
 
 ```
 C:\Java\DB\                        <- 本地运行时（不入仓，整目录可搬）
-  DBDevCenter.exe                  <- 发布产物，双击运行
+  MiddlewareConsole.exe                  <- 发布产物，双击运行
   app\catalog.json / state.json    <- 清单是随程序分发的文本；state 是本机状态，不入仓
   mysql\ redis\ rabbitmq\ erlang\ elasticsearch\
   data\{mysql,redis,rabbitmq,elasticsearch}\

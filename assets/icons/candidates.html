@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>中间件管理 图标候选</title>
+<style>
+  :root {
+    --bg: #eef1f5;
+    --card: #ffffff;
+    --border: #e0e5ec;
+    --text: #20242a;
+    --muted: #6e7680;
+    --green: #1e9650;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 42px 40px 50px; }
+  h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: .2px; }
+  .sub { margin: 0 0 30px; color: var(--muted); font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 20px 18px 18px;
+    box-shadow: 0 8px 22px rgba(20, 30, 40, .06);
+  }
+  .preview { height: 196px; display: flex; align-items: center; justify-content: center; }
+  .tile {
+    width: 166px; height: 166px; border-radius: 38px;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 12px 26px rgba(16, 24, 32, .20);
+    position: relative;
+    overflow: visible;
+  }
+  .tile::after {
+    content: "";
+    position: absolute; inset: 0;
+    border-radius: inherit;
+    background: linear-gradient(160deg, rgba(255,255,255,.20), rgba(255,255,255,0) 45%);
+    pointer-events: none;
+  }
+  .tile img, .tile svg { width: 92px; height: 92px; display: block; position: relative; z-index: 1; }
+  .num {
+    position: absolute; top: -10px; left: -10px; z-index: 2;
+    width: 32px; height: 32px; border-radius: 50%;
+    background: var(--green); color: white;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 15px;
+    box-shadow: 0 3px 8px rgba(0,0,0,.18);
+    border: 2px solid white;
+  }
+  .name { margin-top: 12px; font-size: 15px; font-weight: 700; }
+  .meta { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+  .tile.green { background: linear-gradient(145deg, #2ab56e 0%, #127147 100%); }
+  .tile.navy { background: linear-gradient(145deg, #202b42 0%, #0c111d 100%); }
+  .tile.light { background: linear-gradient(145deg, #ffffff 0%, #eef2f6 100%); border: 1px solid #d8dfe7; }
+  .tile.teal { background: linear-gradient(145deg, #19b3a7 0%, #0b647c 100%); }
+  .tile.blue { background: linear-gradient(145deg, #3b7dc4 0%, #17335c 100%); }
+  .tile.slate { background: linear-gradient(145deg, #37434f 0%, #171e25 100%); }
+  .tile.darkgreen { background: linear-gradient(145deg, #1d8a58 0%, #0b3f2a 100%); }
+  .tile.purple { background: linear-gradient(145deg, #7a68e0 0%, #342878 100%); }
+  .footer { margin-top: 26px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+  .footer b { color: #46505a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>中间件管理 · 图标候选</h1>
+  <p class="sub">8 个矢量方案（开源图标库 + 自绘），选中后做成多尺寸 ico，同时用于窗口、任务栏和托盘。</p>
+
+  <div class="grid">
+    <div class="card">
+      <div class="preview">
+        <div class="tile green">
+          <span class="num">1</span>
+          <img src="https://api.iconify.design/tabler/database.svg?color=white" alt="Tabler database">
+        </div>
+      </div>
+      <div class="name">绿色扁平 · 白色数据库</div>
+      <div class="meta">Tabler Icons · MIT<br>干净、克制，和现在的绿色主操作最搭</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile navy">
+          <span class="num">2</span>
+          <img src="https://api.iconify.design/lucide/database.svg?color=%237CFF9E" alt="Lucide database">
+        </div>
+      </div>
+      <div class="name">深色霓虹 · 荧光数据库</div>
+      <div class="meta">Lucide · ISC<br>开发者工具感强，适合深色任务栏</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile light">
+          <span class="num">3</span>
+          <img src="https://api.iconify.design/bi/database-fill.svg?color=%23155E3B" alt="Bootstrap database">
+        </div>
+      </div>
+      <div class="name">浅色描边 · 深绿数据库</div>
+      <div class="meta">Bootstrap Icons · MIT<br>轻量、接近 Windows 原生应用的观感</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile teal">
+          <span class="num">4</span>
+          <img src="https://api.iconify.design/ph/database-duotone.svg?color=white" alt="Phosphor database">
+        </div>
+      </div>
+      <div class="name">青绿双色 · 柔和数据库</div>
+      <div class="meta">Phosphor · MIT<br>比纯线性图标更有层次，但不花哨</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile blue">
+          <span class="num">5</span>
+          <img src="https://api.iconify.design/mdi/database.svg?color=white" alt="Material database">
+        </div>
+      </div>
+      <div class="name">深蓝实心 · Material 数据库</div>
+      <div class="meta">Material Design Icons · Apache-2.0<br>最稳妥的通用数据库符号</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile slate">
+          <span class="num">6</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="#B6FF6A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-label="Stacked databases">
+            <ellipse cx="12" cy="5" rx="6.2" ry="2.6"/>
+            <path d="M5.8 5v5.2c0 1.44 2.78 2.6 6.2 2.6s6.2-1.16 6.2-2.6V5"/>
+            <path d="M5.8 10.2v5.2c0 1.44 2.78 2.6 6.2 2.6s6.2-1.16 6.2-2.6v-5.2"/>
+            <circle cx="19.6" cy="18.4" r="1.25" fill="#B6FF6A" stroke="none"/>
+          </svg>
+        </div>
+      </div>
+      <div class="name">深色堆叠 · 荧光绿描边</div>
+      <div class="meta">自绘 · 无第三方授权<br>强调“多层中间件”，比单个数据库更有辨识度</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile darkgreen">
+          <span class="num">7</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-label="Database with status dot">
+            <ellipse cx="11" cy="5.4" rx="6.2" ry="2.6"/>
+            <path d="M4.8 5.4v6c0 1.44 2.78 2.6 6.2 2.6s6.2-1.16 6.2-2.6v-6"/>
+            <path d="M4.8 11.4v6c0 1.44 2.78 2.6 6.2 2.6s6.2-1.16 6.2-2.6v-6"/>
+            <circle cx="18.6" cy="18.2" r="3.9" fill="#1E9650" stroke="#FFFFFF" stroke-width="1.5"/>
+            <path d="M16.9 18.2l1.2 1.2 2-2.3" stroke="#FFFFFF" stroke-width="1.4"/>
+          </svg>
+        </div>
+      </div>
+      <div class="name">绿色数据库 · 状态角标</div>
+      <div class="meta">自绘 · 无第三方授权<br>数据库 + 健康状态，和“控制面板”的定位最直接</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile purple">
+          <span class="num">8</span>
+          <img src="https://api.iconify.design/solar/database-bold-duotone.svg?color=white" alt="Solar database">
+        </div>
+      </div>
+      <div class="name">紫蓝立体 · 双色调数据库</div>
+      <div class="meta">Solar · MIT<br>更偏产品化的立体感，适合放在桌面/开始菜单</div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <b>说明：</b>1/2/3/4/5/8 来自开源图标库（Tabler、Lucide、Bootstrap Icons、Phosphor、Material Design Icons、Solar），均为 MIT/ISC/Apache-2.0 许可，可商用；6/7 为自绘。选中的方案会重新绘制成 16/24/32/48/64/128/256 多尺寸 ico，并用于 exe、窗口、任务栏和托盘。
+  </div>
+</div>
+</body>
+</html>

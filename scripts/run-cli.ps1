@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  运行 DBDevCenter CLI 并返回其真实退出码。
+  运行 MiddlewareConsole CLI 并返回其真实退出码。
   用 cmd 的 `start /wait`：只等 exe 本身，不会像 Start-Process -Wait 那样等它拉起的后台组件。
 .EXAMPLE
-  powershell -File scripts\run-cli.ps1 -Exe runtime\test-runtime\DBDevCenter.exe status
+  powershell -File scripts\run-cli.ps1 -Exe runtime\test-runtime\MiddlewareConsole.exe status
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Exe,

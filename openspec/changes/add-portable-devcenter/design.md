@@ -40,7 +40,7 @@
 ### D2. 引擎与界面同进程，组件进程独立存活
 
 ```
-+----------------------------- DBDevCenter.exe ------------------------------+
++----------------------------- MiddlewareConsole.exe ------------------------------+
 |  UI (WinForms, single STA thread)                                          |
 |   组件页 / 资源页 / 设置页 / 托盘 / 原生对话框                              |
 |            | 订阅状态事件, 提交操作                                         |
@@ -48,7 +48,7 @@
 |  Supervisor (async, 1s tick)                                               |
 |   - TCP 监听表(P/Invoke) + 进程信息                                         |
 |   - 每组件状态机 + 单飞操作锁(SemaphoreSlim)                                |
-|   - 跨进程命名信号量(Local\DBDevCenter.Op.<id>)，UI 与多个 CLI 进程互斥     |
+|   - 跨进程命名信号量(Local\MiddlewareConsole.Op.<id>)，UI 与多个 CLI 进程互斥     |
 |   - 按需健康检查(MySQL ping/Redis PONG/Rabbit API/ES health)                 |
 |   - 日志尾部、内存统计                                                      |
 |            |                                                               |
@@ -77,7 +77,7 @@
 - 保存：定位托管键所在行，只替换值部分；保留缩进、行内注释、键顺序与其余字节。文件编码（BOM 有无）、换行风格按原文件检测并保持。唯一例外是 JVM options（`heap.options`）：该格式的解析器不接受 UTF-8 BOM（ES 会直接报 `improperly formatted JVM option`），保存时始终去除。托管键缺失时追加到文件末尾：
 
 ```
-# --- managed by DBDevCenter (auto-generated, safe to edit values) ---
+# --- managed by MiddlewareConsole (auto-generated, safe to edit values) ---
 innodb_buffer_pool_size=128M
 ```
 
@@ -120,7 +120,7 @@ innodb_buffer_pool_size=128M
 
 ```
 +----------------------------------------------------------------------+
-| DB Dev Center                                          _  []  X      |
+| 中间件管理                                          _  []  X      |
 +----------------------------------------------------------------------+
 | [首页] [MySQL] [Redis] [RabbitMQ] [Elasticsearch] [设置]              |
 |                                                                      |
@@ -150,7 +150,7 @@ innodb_buffer_pool_size=128M
 
 - 通过 `RABBITMQ_ERLANG_COOKIE` 尝试把 cookie 收敛到根目录；实现阶段必须用 `rabbitmqctl status` 验证节点与 CLI 仍能通信。若 Erlang 仍强制读 `%USERPROFILE%\.erlang.cookie`，则在设置/关于页明确列为“根目录外状态”，并说明删除根目录后它仍存在。
 - 不写注册表、不装服务、不设自启；快捷方式仅作为可选的用户行为，不是程序依赖。
-- 程序自身日志写 `logs\devcenter\`，按大小轮转，避免污染组件日志目录。
+- 程序自身日志写 `logs\middleware-console\`，按大小轮转，避免污染组件日志目录。
 
 ### D10. 迁移与兼容
 

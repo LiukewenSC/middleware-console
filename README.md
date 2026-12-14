@@ -1,13 +1,13 @@
-# middleware-console
+# middleware-console / 中间件管理
 
-本地开发环境中间件管理器：把 MySQL / Redis / RabbitMQ / Elasticsearch 的绿色启停、组件安装、内存与端口配置、日志与状态，收敛到一个可双击运行的 Windows 原生程序 `DBDevCenter.exe` 里。
+本地开发环境中间件管理器：把 MySQL / Redis / RabbitMQ / Elasticsearch 的绿色启停、组件安装、内存与端口配置、日志与状态，收敛到一个可双击运行的 Windows 原生程序 `MiddlewareConsole.exe` 里。
 
 本仓库是**代码与规格的唯一来源**。它不包含任何中间件程序本体、数据、日志或下载包——那些是每台机器各自的本地运行时文件，见 [本地文件说明](docs/local-files.md)。
 
 ## 当前状态
 
-- `add-portable-devcenter` 的规划与主体实现已完成：单 exe、GUI + CLI、组件安装/接管/修复/移除、托管配置、搬家修复、托盘与单实例。
-- 已在隔离运行时 `runtime\test-runtime` 完成四组件安装、启停、配置保存、复制目录后的路径修复等端到端验证；`dotnet test` 19 项通过。
+- OpenSpec change 的规划与主体实现已完成（change 名 `add-portable-devcenter` 为历史命名）：单 exe、GUI + CLI、组件安装/接管/修复/移除、托管配置、搬家修复、托盘与单实例。
+- 已在隔离运行时 `runtime\test-runtime` 完成四组件安装、启停、配置保存、复制目录后的路径修复等端到端验证；`dotnet test` 31 项通过。
 - 旧的 PowerShell 实现保存在 `legacy\` 作参照；当前在用的 `C:\Java\DB` 运行时未被本仓库改动。
 - 尚未完成：自定义图标、代码签名、跨大版本升级、应用自更新（见“已知限制”）。
 
@@ -22,9 +22,9 @@ middleware-console\
     publish.ps1                构建并产出分发包（exe + app\catalog.json）
     run-cli.ps1                启停类 CLI 验证（start /wait，只等 exe 本身）
     run-cli-capture.ps1        需要捕获输出的 CLI 验证（status/install/repair 等）
-    gui-capture.ps1            只抓 DB Dev Center 窗口（PrintWindow）
-  src\DBDevCenter\             C# / .NET 10 WinForms 主程序
-  tests\DBDevCenter.Tests\     xUnit 单元与集成测试
+    gui-capture.ps1            只抓 中间件管理 窗口（PrintWindow）
+  src\MiddlewareConsole\             C# / .NET 10 WinForms 主程序
+  tests\MiddlewareConsole.Tests\     xUnit 单元与集成测试
   runtime\                     本地联调运行时（gitignored）
 ```
 
@@ -34,7 +34,7 @@ middleware-console\
 dotnet build middleware-console.slnx
 dotnet test  middleware-console.slnx
 
-# 产出 artifacts\dist（exe + app\catalog.json）和 artifacts\DBDevCenter-<version>-win-x64.zip
+# 产出 artifacts\dist（exe + app\catalog.json）和 artifacts\MiddlewareConsole-<version>-win-x64.zip
 powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
 ```
 
@@ -42,7 +42,7 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
 
 ## 运行
 
-把分发包解压到任意**可写**目录（不要放 `Program Files`），双击 `DBDevCenter.exe`：
+把分发包解压到任意**可写**目录（不要放 `Program Files`），双击 `MiddlewareConsole.exe`：
 
 - 无参数：打开控制面板。
 - 带参数：CLI 模式，输出到当前控制台并返回退出码（成功 0，失败 1）。
@@ -51,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
 
 ```
 <运行时>\
-  DBDevCenter.exe
+  MiddlewareConsole.exe
   app\catalog.json  app\state.json  app\ui-settings.json
   mysql\ redis\ rabbitmq\ erlang\ elasticsearch\
   data\ logs\ run\ _downloads\ _staging\
@@ -70,15 +70,15 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
 ## CLI
 
 ```text
-DBDevCenter.exe                       打开控制面板
-DBDevCenter.exe status                查看状态、版本、端口、账号、连接串、内存
-DBDevCenter.exe start <target>        启动组件
-DBDevCenter.exe stop <target>         停止组件
-DBDevCenter.exe restart <target>      重启组件
-DBDevCenter.exe install <id> [--file <本地zip>]
-DBDevCenter.exe repair <id> [--file <本地zip>]
-DBDevCenter.exe remove <id> [--with-data] [--with-logs]
-DBDevCenter.exe repair-paths          修复搬家后的路径配置
+MiddlewareConsole.exe                       打开控制面板
+MiddlewareConsole.exe status                查看状态、版本、端口、账号、连接串、内存
+MiddlewareConsole.exe start <target>        启动组件
+MiddlewareConsole.exe stop <target>         停止组件
+MiddlewareConsole.exe restart <target>      重启组件
+MiddlewareConsole.exe install <id> [--file <本地zip>]
+MiddlewareConsole.exe repair <id> [--file <本地zip>]
+MiddlewareConsole.exe remove <id> [--with-data] [--with-logs]
+MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 ```
 
 目标别名：`mysql`、`redis`、`rabbitmq`（也接受 `rabbit` / `mq`）、`es`（也接受 `elasticsearch`）、`all`。安装 id 为 `mysql` / `redis` / `rabbitmq` / `es`（RabbitMQ 会自动处理 Erlang 依赖）。

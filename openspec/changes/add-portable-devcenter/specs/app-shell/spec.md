@@ -15,7 +15,7 @@
 - **THEN** 图形面板在主显示器上打开，且不出现控制台窗口
 
 #### Scenario: 命令行调用
-- **WHEN** 用户执行 `DBDevCenter.exe status`
+- **WHEN** 用户执行 `MiddlewareConsole.exe status`
 - **THEN** 程序输出各组件状态后退出，成功返回 0
 
 #### Scenario: 参数错误
