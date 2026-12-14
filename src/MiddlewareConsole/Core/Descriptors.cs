@@ -374,7 +374,7 @@ public static class Descriptors
             ["mysql.buffer"] = (64, 128, 512),
             ["redis.maxmemory"] = (128, 256, 512),
             ["rabbitmq.watermark"] = (256, 512, 1024),
-            ["es.heap"] = (512, 1024, 2048),
+            ["es.heap"] = (256, 512, 1024),
             ["mysql.performance_schema"] = (0, 0, 0), // 由枚举单独处理
         };
 
