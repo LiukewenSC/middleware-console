@@ -1,0 +1,29 @@
+# 本地运行时文件：只属于本机，不入仓（见 docs/local-files.md）
+# 若在仓库内做联调，请把运行时放在 runtime/ 或仓库外目录，不要提交以下内容
+/runtime/
+/mysql/
+/redis/
+/rabbitmq/
+/elasticsearch/
+/erlang/
+/data/
+/logs/
+/run/
+/_downloads/
+/_staging/
+/app/state.json
+*.pid
+*.part
+
+# .NET 构建与发布产物
+[Bb]in/
+[Oo]bj/
+artifacts/
+publish/
+*.user
+*.suo
+
+# 本地快捷方式与编辑器杂项
+*.lnk
+.vs/
+.idea/

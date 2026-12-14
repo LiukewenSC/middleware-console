@@ -1,0 +1,4 @@
+# Elasticsearch 本地测试堆大小：固定 512MB
+# 需要更多内存时改成 1g，然后重启 ES
+-Xms512m
+-Xmx512m

@@ -1,0 +1,23 @@
+cluster.name: local-dev
+node.name: local-node
+discovery.type: single-node
+
+network.host: 127.0.0.1
+http.port: 9200
+transport.port: 9300
+
+path.data: C:/Java/DB/data/elasticsearch
+path.logs: C:/Java/DB/logs/elasticsearch
+
+# 本地测试：关闭安全认证，免证书、免密码
+xpack.security.enabled: false
+xpack.security.enrollment.enabled: false
+xpack.security.transport.ssl.enabled: false
+xpack.security.http.ssl.enabled: false
+
+# 降低内存和后台开销
+xpack.ml.enabled: false
+ingest.geoip.downloader.enabled: false
+cluster.routing.allocation.disk.threshold_enabled: false
+
+action.destructive_requires_name: true
