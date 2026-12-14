@@ -6,9 +6,10 @@
 
 ## 当前状态
 
-- OpenSpec change `add-portable-devcenter` 已完成规划（proposal / design / tasks / 五个 capability spec），尚未开始写 C# 代码。
-- 旧的 PowerShell 实现已迁入 `legacy/` 作为参照和回归基线，正文见 `legacy/README.md`。
-- 现在正在用的本地环境仍是 `C:\Java\DB`（脚本、程序、数据都在那里，未改动）；新程序完成后会接管该目录，而不是把代码放回该目录里开发。
+- `add-portable-devcenter` 的规划与主体实现已完成：单 exe、GUI + CLI、组件安装/接管/修复/移除、托管配置、搬家修复、托盘与单实例。
+- 已在隔离运行时 `runtime\test-runtime` 完成四组件安装、启停、配置保存、复制目录后的路径修复等端到端验证；`dotnet test` 19 项通过。
+- 旧的 PowerShell 实现保存在 `legacy\` 作参照；当前在用的 `C:\Java\DB` 运行时未被本仓库改动。
+- 尚未完成：自定义图标、代码签名、跨大版本升级、应用自更新（见“已知限制”）。
 
 ## 仓库结构
 
@@ -16,36 +17,128 @@
 middleware-console\
   docs\local-files.md          本地文件边界说明（先读这个）
   legacy\                      旧 PowerShell 实现（只读参照，不再演进）
-    db.ps1 / db-panel.ps1 ...  启停引擎与旧面板
-    config-examples\           当时四个组件的真实配置样本（路径为旧运行时示例）
-    README.md                  旧环境说明（路径指向 C:\Java\DB，仅作历史记录）
   openspec\                    规格与 change
-    config.yaml
-    changes\add-portable-devcenter\
-  src\                         （待实现）C# 工程，见 tasks.md 1.1
-  tests\                       （待实现）
+  scripts\
+    publish.ps1                构建并产出分发包（exe + app\catalog.json）
+    run-cli.ps1                启停类 CLI 验证（start /wait，只等 exe 本身）
+    run-cli-capture.ps1        需要捕获输出的 CLI 验证（status/install/repair 等）
+    gui-capture.ps1            只抓 DB Dev Center 窗口（PrintWindow）
+  src\DBDevCenter\             C# / .NET 10 WinForms 主程序
+  tests\DBDevCenter.Tests\     xUnit 单元与集成测试
+  runtime\                     本地联调运行时（gitignored）
 ```
 
-## 本地运行时（不入仓）
+## 构建、测试与发布
 
-程序发布后放到一个本地目录（例如当前在用的 `C:\Java\DB`，也可以是任意可写目录），运行时布局为：
+```powershell
+dotnet build middleware-console.slnx
+dotnet test  middleware-console.slnx
+
+# 产出 artifacts\dist（exe + app\catalog.json）和 artifacts\DBDevCenter-<version>-win-x64.zip
+powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
+```
+
+发布为 .NET 10 单文件自包含 exe（win-x64，非裁剪，约 123MB），目标机不需要预装 .NET 运行时。
+
+## 运行
+
+把分发包解压到任意**可写**目录（不要放 `Program Files`），双击 `DBDevCenter.exe`：
+
+- 无参数：打开控制面板。
+- 带参数：CLI 模式，输出到当前控制台并返回退出码（成功 0，失败 1）。
+
+首次运行会在 exe 所在目录创建运行时布局，并按“未安装”展示四个组件：
 
 ```
-<runtime>\
+<运行时>\
   DBDevCenter.exe
-  app\catalog.json, app\state.json, app\templates\
+  app\catalog.json  app\state.json  app\ui-settings.json
   mysql\ redis\ rabbitmq\ erlang\ elasticsearch\
   data\ logs\ run\ _downloads\ _staging\
 ```
 
-要点：
+界面分三页：
 
-- **exe 在哪，程序、数据、日志就在哪**；整个目录可搬家，程序会提示并修复配置里的绝对路径。
-- `data\`、`logs\`、`_downloads\`、各组件目录、以及 `app\state.json` 都是本地状态，**不要提交进 git**，也不要从仓库恢复它们。
-- 仓库内联调时，把运行时放在仓库外的目录，或放在已在 `.gitignore` 中的 `runtime\` 下。
+- **组件服务**：组件列表 + 右侧详情。每行显示版本、端口、运行状态与内存；详情区显示连接串、数据/日志路径、诊断信息和启停/安装/修复/移除/打开目录等操作。
+- **资源配置**：只列已安装组件的托管键（内存、策略、端口），提供省内存/默认/性能预设、预计空闲占用、本机内存与超限提示。
+- **设置**：根目录、关闭窗口行为（隐藏到托盘/直接退出）、根目录外状态说明（Erlang cookie、快捷方式）。
 
-详细规则见 [docs/local-files.md](docs/local-files.md)，产品行为要求见 `openspec\changes\add-portable-devcenter\specs\portable-root\spec.md`。
+关闭窗口默认隐藏到托盘，组件继续运行；再次双击 exe 会唤起已有窗口（单实例）。托盘菜单包含显示面板、启动全部、停止全部、退出。
 
-## 后续步骤
+## CLI
 
-按 `openspec\changes\add-portable-devcenter\tasks.md` 顺序实现：工程骨架 → 组件描述与配置层 → 监督器与启停 → 界面 → 安装供应 → 根目录与搬家 → 集成回归。代码完成并通过回归前，日常启停继续使用 `C:\Java\DB` 里的旧脚本。
+```text
+DBDevCenter.exe                       打开控制面板
+DBDevCenter.exe status                查看状态、版本、端口、账号、连接串、内存
+DBDevCenter.exe start <target>        启动组件
+DBDevCenter.exe stop <target>         停止组件
+DBDevCenter.exe restart <target>      重启组件
+DBDevCenter.exe install <id> [--file <本地zip>]
+DBDevCenter.exe repair <id> [--file <本地zip>]
+DBDevCenter.exe remove <id> [--with-data] [--with-logs]
+DBDevCenter.exe repair-paths          修复搬家后的路径配置
+```
+
+目标别名：`mysql`、`redis`、`rabbitmq`（也接受 `rabbit` / `mq`）、`es`（也接受 `elasticsearch`）、`all`。安装 id 为 `mysql` / `redis` / `rabbitmq` / `es`（RabbitMQ 会自动处理 Erlang 依赖）。
+
+## 安装与接管
+
+- **在线安装**：`install <id>` 从 `app\catalog.json` 的 HTTPS 源下载，按 SHA256 校验后解压到 `_staging`、校验布局、落位、生成配置、执行组件初始化，最后启动→探活→停止做冒烟验证。
+- **本地安装**：`install <id> --file <zip>`，跳过下载但同样校验 SHA256、解压、初始化和冒烟；RabbitMQ 的 Erlang 依赖会优先在同一目录查找同名 zip。
+- **接管现有安装**：首次运行扫描根目录，以“可执行体存在 + 版本探测成功”为准登记，不下载、不改写现有配置。CLI 的 `status` 会显示识别到的版本。
+- **修复**：`repair <id>` 重新落位程序文件，保留 `data\` 和已有配置；配置在替换前从旧目录复制回来（JVM options 的 BOM 会被清理）。
+- **移除**：默认只删程序目录；`--with-data` / `--with-logs` 才删数据/日志，GUI 中删数据需要输入组件名二次确认。
+
+组件专属初始化：
+
+| 组件 | 初始化 |
+|---|---|
+| MySQL | `--initialize-insecure`，起一次实例设置 `root/root`、创建 `test` 库，再优雅关闭 |
+| Redis | 生成 `db.conf`（AOF、128MB 上限、只绑本机） |
+| RabbitMQ | 生成 `rabbitmq.conf` / `enabled_plugins` / `rabbitmq-env-conf.bat`；Erlang 依赖一并安装 |
+| Elasticsearch | 生成 `elasticsearch.yml` 与 `heap.options`（默认 512m），并创建 ES_HOME 下的 `logs\` |
+
+## 托管配置
+
+配置文件是唯一真源：界面每次打开都从文件解析，保存时只改写托管键所在行，保留注释、顺序、缩进、编码与换行风格；键缺失时追加到文件末尾的标记块。唯一例外是 `heap.options`——JVM 参数解析器不接受 UTF-8 BOM，保存时始终去除。
+
+| 组件 | 托管键 | 文件 | 默认 |
+|---|---|---|---|
+| MySQL | `innodb_buffer_pool_size` | `mysql\my.ini` | 64M |
+| MySQL | `performance_schema` | 同上 | OFF |
+| MySQL | `port`（[mysqld] 与 [client] 同步） | 同上 | 3306 |
+| Redis | `maxmemory` / `maxmemory-policy` | `redis\db.conf` | 128mb / allkeys-lru |
+| Redis | `port` | 同上 | 6379 |
+| RabbitMQ | `vm_memory_high_watermark.absolute` | `rabbitmq\rabbitmq.conf` | 256MiB |
+| RabbitMQ | `listeners.tcp.default` / `management.tcp.port` | 同上 | 5672 / 15672 |
+| Elasticsearch | `-Xms` / `-Xmx`（强制同值） | `elasticsearch\config\jvm.options.d\heap.options` | 512m |
+| Elasticsearch | `http.port` | `elasticsearch\config\elasticsearch.yml` | 9200 |
+
+所有托管键统一要求重启对应组件后生效；界面会提示“需重启”，并提供“保存并重启受影响组件”。保存前校验范围与组件约束（ES 堆同值、MySQL 缓冲池为 1MB 整数倍等），并检查目标端口是否被占用。
+
+资源页的“预计空闲占用”按实测基线估算：MySQL 缓冲池 + 固定开销、Redis 数据上限比例、RabbitMQ 水位比例、ES 堆 × 约 1.63；只统计已安装组件，超过本机内存 50% 时警告。
+
+## 根目录与搬家
+
+- 根目录 = exe 所在目录，所有路径由它推导；不依赖当前工作目录、环境变量或注册表。
+- `app\state.json` 记录上次解析到的根路径。启动时若与当前路径不一致，进入“目录已移动”状态，列出受影响文件/行/旧值→新值，确认后重写；拒绝则进入只读模式（可查看/停止，禁止启动、安装、保存配置）。
+- 修复前必须停止全部组件（运行中改 `datadir` / `path.data` 有数据风险）；修复会清理 `run\*.pid` 与旧的 `*-launch.cmd`。
+- 已验证流程：停止全部 → 复制整个运行时到新路径 → `status` 看到“根路径待修复” → `repair-paths` → 组件从新路径正常启动。`status` 只读查看，`stop` 始终允许（避免“要修复必须先停、但停被拒绝”的死锁）。
+- 根目录外状态：Erlang cookie 已实测通过 `RABBITMQ_ERLANG_COOKIE` 收敛到 `app\erlang-cookie\.erlang.cookie`，本程序启停时以该值为准；`%USERPROFILE%\.erlang.cookie` 可能仍被 Erlang 维护，旧脚本直启时读它，两处应保持一致。桌面/任务栏快捷方式属于用户外壳，不入仓。
+
+## 测试
+
+- `dotnet test`：19 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、状态文件损坏识别、catalog 校验。
+- 隔离运行时 `runtime\test-runtime`：四个组件均已安装；`runtime\test-runtime-moved` 是搬家验证副本（可删除）。
+- 端到端已覆盖：本地 zip 安装（Redis/MySQL/Erlang+RabbitMQ/ES）、冒烟验证、修复保留配置、GUI 启停、单实例与托盘唤起、资源页预设与保存、搬家修复、分发包在空目录自举。
+
+## 已知限制
+
+- exe 未签名，首次从网络获取时可能触发 SmartScreen/AV；属于个人绿色工具，按提示放行即可。
+- 不支持跨大版本升级（ES/MySQL 数据格式可能不兼容）；同大版本修复/重装保留数据。
+- 不提供应用自更新、崩溃上报、遥测；不写注册表、不装服务、不设自启。
+- 托盘菜单本身未做自动化点击测试；其动作与主界面按钮走同一套引擎方法。
+
+## 本地文件边界
+
+源码与规格只在本仓库；组件程序、`data\`、`logs\`、`run\`、`_downloads\`、`_staging\`、`app\state.json`、`app\ui-settings.json` 与发布产物都是本地运行时文件，已被 `.gitignore` 排除。判断标准：删除后能否由仓库重新生成；数据除外，只能靠备份恢复。详见 [docs/local-files.md](docs/local-files.md)。

@@ -38,14 +38,21 @@ C:\Java\DB\                        <- 本地运行时（不入仓，整目录可
 
 - `openspec\` 整体迁入本仓库，成为唯一规格来源；旧目录不再维护第二份 OpenSpec。
 - 旧脚本 `db.ps1`、`db-panel.ps1`、各 `.bat`/`.vbs`、旧 `README.md` 复制到 `legacy\` 保存（含四个组件当时的真实配置样本在 `legacy\config-examples\`）。样本里写死的 `C:\Java\DB` 只是历史运行时路径，示例而已，不要直接拿去启动。
-- 没有迁移：四个组件的程序目录、`data\`、`logs\`、`run\`、`_downloads\` 和快捷方式 `.lnk`。它们仍然只存在于 `C:\Java\DB`，正在使用的本地环境、数据和旧入口脚本全部保留、不动。新程序做好并通过回归前，日常仍用旧脚本启停。
+- 没有迁移：四个组件的程序目录、`data\`、`logs\`、`run\`、`_downloads\` 和快捷方式 `.lnk`。它们仍然只存在于 `C:\Java\DB`，正在使用的本地环境、数据和旧入口脚本全部保留、不动。新程序已在 `runtime\test-runtime` 隔离验证；是否把 `C:\Java\DB` 的入口切到新 exe，等用户确认后再做（任务 7.4 / 7.5）。
 - 没有迁移旧目录的 `.git`（它处于“几乎所有文件已暂存”的状态，本身就是本地文件误入仓的例子）。本仓库重新 `git init`，`.gitignore` 已覆盖上表所有本地路径，提交前应先确认 `git status` 里没有程序目录、数据或下载包。
+
+主体实现完成后，仓库内还有几处**仅用于联调**的本地目录（全部 gitignored）：
+
+- `runtime\test-runtime\`：隔离验证运行时，已安装四个组件并完成启停/配置/搬家验证；可直接用来试用新程序。
+- `runtime\test-runtime-moved\`：搬家验证副本（可删）。
+- `runtime\fresh-test\`：分发包解压自举验证（可删）。
+- `artifacts\`：构建、发布与分发包产物（可删，重新运行 `scripts\publish.ps1` 生成）。
 
 ## 四、根目录外的残留
 
 有两个本机状态不在运行时目录里，搬家或删目录时要心里有数：
 
-- `%USERPROFILE%\.erlang.cookie`：RabbitMQ/Erlang 在 Windows 上的固定位置。实现阶段会验证能否用 `RABBITMQ_ERLANG_COOKIE` 收敛到根目录内；不能时，界面会把它列为“根目录外状态”。删掉运行时目录不会删它，它在节点停止时可删，下次启动重建。
+- `%USERPROFILE%\.erlang.cookie`：RabbitMQ/Erlang 在 Windows 上的固定位置。已实测 `RABBITMQ_ERLANG_COOKIE` 能把本程序的节点与 `rabbitmqctl` 收敛到 `app\erlang-cookie\.erlang.cookie`；用户目录下的同名文件可能仍被 Erlang 维护，旧脚本直启时读它，两处应保持一致。删掉运行时目录不会删它，它在节点停止时可删，下次启动重建。
 - 桌面/任务栏快捷方式：属于用户外壳，不是程序依赖；指向新 exe 后即可，不入仓。
 
 ## 五、备份建议

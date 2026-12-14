@@ -22,6 +22,8 @@ artifacts/
 publish/
 *.user
 *.suo
+TestResults/
+*.dmp
 
 # 本地快捷方式与编辑器杂项
 *.lnk

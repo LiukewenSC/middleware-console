@@ -1,0 +1,56 @@
+<#
+.SYNOPSIS
+  Build DBDevCenter and produce a distributable zip (exe + app\catalog.json).
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
+  powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
+#>
+param(
+    [string]$Version = "1.0.0",
+    [string]$Configuration = "Release"
+)
+
+$ErrorActionPreference = "Stop"
+$repo = Split-Path -Parent $PSScriptRoot
+$publishDir = Join-Path $repo "artifacts\release"
+$distDir = Join-Path $repo "artifacts\dist"
+$zipPath = Join-Path $repo "artifacts\DBDevCenter-$Version-win-x64.zip"
+
+if (Test-Path $publishDir) { Remove-Item -Recurse -Force $publishDir }
+if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+New-Item -ItemType Directory -Force $publishDir, $distDir | Out-Null
+
+Push-Location $repo
+try {
+    dotnet publish "src\DBDevCenter\DBDevCenter.csproj" -c $Configuration -o $publishDir --nologo
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+    $exe = Join-Path $publishDir "DBDevCenter.exe"
+    if (-not (Test-Path $exe)) { throw "publish output is missing DBDevCenter.exe" }
+
+    # Run status once so the app seeds app\catalog.json next to the exe.
+    # Redirect output to make Start-Process -Wait really wait for this WinExe.
+    $seedOut = Join-Path $env:TEMP "dbdev-seed.out"
+    $seedErr = Join-Path $env:TEMP "dbdev-seed.err"
+    Remove-Item -Force $seedOut, $seedErr -ErrorAction SilentlyContinue
+    Start-Process -FilePath $exe -ArgumentList 'status' -Wait -WindowStyle Hidden `
+        -RedirectStandardOutput $seedOut -RedirectStandardError $seedErr
+    Remove-Item -Force $seedOut, $seedErr -ErrorAction SilentlyContinue
+
+    $catalog = Join-Path $publishDir "app\catalog.json"
+    if (-not (Test-Path $catalog)) { throw "failed to seed app\catalog.json" }
+
+    Copy-Item -Force $exe (Join-Path $distDir "DBDevCenter.exe")
+    New-Item -ItemType Directory -Force (Join-Path $distDir "app") | Out-Null
+    Copy-Item -Force $catalog (Join-Path $distDir "app\catalog.json")
+
+    if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+    Compress-Archive -Path (Join-Path $distDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+    Write-Host "[OK] package: $zipPath"
+    Get-ChildItem (Join-Path $distDir "DBDevCenter.exe") |
+        Select-Object Name, @{ n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
+    Get-Item $zipPath | Select-Object Name, @{ n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
+}
+finally {
+    Pop-Location
+}

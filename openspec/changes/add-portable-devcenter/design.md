@@ -48,6 +48,7 @@
 |  Supervisor (async, 1s tick)                                               |
 |   - TCP 监听表(P/Invoke) + 进程信息                                         |
 |   - 每组件状态机 + 单飞操作锁(SemaphoreSlim)                                |
+|   - 跨进程命名信号量(Local\DBDevCenter.Op.<id>)，UI 与多个 CLI 进程互斥     |
 |   - 按需健康检查(MySQL ping/Redis PONG/Rabbit API/ES health)                 |
 |   - 日志尾部、内存统计                                                      |
 |            |                                                               |
@@ -73,7 +74,7 @@
 ### D4. 配置：文件是真源，行级托管改写
 
 - 加载：按组件解析端口与托管键，得到 `ResolvedConfig`；Supervisor 与 UI 都从它取端口，不再有常量副本。
-- 保存：定位托管键所在行，只替换值部分；保留缩进、行内注释、键顺序与其余字节。文件编码（BOM 有无）、换行风格按原文件检测并保持。托管键缺失时追加到文件末尾：
+- 保存：定位托管键所在行，只替换值部分；保留缩进、行内注释、键顺序与其余字节。文件编码（BOM 有无）、换行风格按原文件检测并保持。唯一例外是 JVM options（`heap.options`）：该格式的解析器不接受 UTF-8 BOM（ES 会直接报 `improperly formatted JVM option`），保存时始终去除。托管键缺失时追加到文件末尾：
 
 ```
 # --- managed by DBDevCenter (auto-generated, safe to edit values) ---
