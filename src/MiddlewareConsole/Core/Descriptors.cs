@@ -232,7 +232,7 @@ public static class Descriptors
                     Id = "redis.maxmemory", ComponentId = "redis", Label = "数据上限",
                     FileRel = "redis/db.conf", Format = ConfigFormat.Redis, ConfigKey = "maxmemory",
                     Kind = "MemoryMB", Suffix = "mb", Min = 32, Max = 8192, UnitLabel = "MB",
-                    IsMemory = true, EstimateBaseline = 13, EstimateFactor = 0.25,
+                    IsMemory = true, EstimateBaseline = 13, EstimateFactor = 0.0,
                 },
                 new ManagedKeyDef
                 {
@@ -323,7 +323,7 @@ public static class Descriptors
                     Id = "es.heap", ComponentId = "es", Label = "JVM 堆",
                     FileRel = "elasticsearch/config/jvm.options.d/heap.options", Format = ConfigFormat.Heap, ConfigKey = "-Xms",
                     Kind = "HeapMB", Min = 256, Max = 16384, UnitLabel = "MB",
-                    IsMemory = true, EstimateBaseline = 0, EstimateFactor = 1.63, SyncConfigKey = "-Xmx",
+                    IsMemory = true, EstimateBaseline = 365, EstimateFactor = 1.0, SyncConfigKey = "-Xmx",
                 },
                 new ManagedKeyDef
                 {

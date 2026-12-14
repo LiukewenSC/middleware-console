@@ -160,9 +160,10 @@ public sealed class MainForm : Form
             TextAlign = ContentAlignment.MiddleRight,
             Font = Theme.Small,
             ForeColor = Theme.Muted,
-            Text = "运行中 0/4 · 合计 0 MB",
+            Text = "运行中 0/4 · 合计工作集 0 MB",
             BackColor = Theme.Card,
         };
+        _toolTip.SetToolTip(_globalSummary, "合计工作集是各组件自身所有进程（含 ES 启动器 JVM、MySQL 父子进程等）当前的实际内存占用，启动后会随预热从几十 MB 上升到稳态；预计空闲按托管配置估算。");
         grid.Controls.Add(_statusMessage, 0, 0);
         grid.Controls.Add(_globalSummary, 1, 0);
         bar.Controls.Add(grid);
@@ -311,6 +312,7 @@ public sealed class MainForm : Form
             Text = "运行中 0/4",
             BackColor = Theme.Card,
         };
+        _toolTip.SetToolTip(_homeSummary, "当前工作集包含组件所有自身进程，启动后会随 JVM/InnoDB/Erlang 预热上升；预计空闲按托管配置估算。");
         var actions = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -862,7 +864,7 @@ public sealed class MainForm : Form
         var running = _snapshots.Count(s => s.Runtime == RuntimeState.Running);
         var totalMem = _snapshots.Where(s => s.Runtime == RuntimeState.Running).Sum(s => s.MemoryMB ?? 0);
         var estimate = _engine.EstimateIdleMB();
-        var summary = $"运行中 {running}/{_snapshots.Length} · 合计内存 {totalMem:N0} MB · 预计空闲 ~{estimate:N0} MB";
+        var summary = $"运行中 {running}/{_snapshots.Length} · 合计工作集 {totalMem:N0} MB · 预计空闲 ~{estimate:N0} MB";
         if (_homeSummary is not null)
             _homeSummary.Text = $"运行中 {running}/{_snapshots.Length} · {totalMem:N0} MB · 空闲 ~{estimate:N0} MB";
         if (_globalSummary is not null) _globalSummary.Text = summary;

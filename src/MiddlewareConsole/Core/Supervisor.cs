@@ -158,6 +158,33 @@ public sealed class Supervisor
         catch { return (null, null, null); }
     }
 
+    /// <summary>
+    /// 组件自身所有进程的工作集合计（不只端口占用进程）：
+    /// ES 含启动器 JVM + 服务端 JVM，MySQL 含父/子 mysqld，RabbitMQ 含本根目录 erlang 下的 erl。
+    /// </summary>
+    private long? ComponentMemoryMB(ComponentDescriptor d)
+    {
+        long total = 0;
+        var any = false;
+        foreach (var name in d.ProcessNames)
+        {
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    var path = p.MainModule?.FileName;
+                    if (string.IsNullOrEmpty(path)) continue;
+                    if (!IsOurProcess(d, _root, path, p.ProcessName, false)) continue;
+                    total += p.WorkingSet64 / (1024 * 1024);
+                    any = true;
+                }
+                catch { /* 进程已退出或无权限读取模块路径 */ }
+                finally { p.Dispose(); }
+            }
+        }
+        return any ? total : null;
+    }
+
     /// <summary>轻量刷新全部快照（端口表 + 进程信息 + 配置端口）。</summary>
     public IReadOnlyList<ComponentSnapshot> Refresh()
     {
@@ -198,6 +225,7 @@ public sealed class Supervisor
                 if (ours)
                 {
                     runtime = RuntimeState.Running;
+                    mem = ComponentMemoryMB(d) ?? mem;
                     message = mem is null ? "运行中" : $"运行中 · {mem} MB";
                 }
                 else
