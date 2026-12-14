@@ -37,6 +37,25 @@ public class MiscTests : IDisposable
     }
 
     [Fact]
+    public void RabbitTemplate_UsesStableUniqueNodeName()
+    {
+        var root1 = new RootContext(Path.Combine(_dir, "a"));
+        var root2 = new RootContext(Path.Combine(_dir, "b"));
+        root1.EnsureLayout();
+        root2.EnsureLayout();
+        var rabbit = Descriptors.ById("rabbitmq")!;
+        Templates.WriteAll(rabbit, root1, overwrite: true);
+        Templates.WriteAll(rabbit, root2, overwrite: true);
+
+        var env1 = File.ReadAllText(Path.Combine(root1.RootPath, "rabbitmq", "rabbitmq-env-conf.bat"));
+        var env2 = File.ReadAllText(Path.Combine(root2.RootPath, "rabbitmq", "rabbitmq-env-conf.bat"));
+        Assert.Contains($"rabbit_dbdev_{root1.StableHash()}@localhost", env1);
+        Assert.Contains($"rabbit_dbdev_{root2.StableHash()}@localhost", env2);
+        Assert.NotEqual(root1.StableHash(), root2.StableHash());
+        Assert.Equal(root1.StableHash(), new RootContext(root1.RootPath).StableHash());
+    }
+
+    [Fact]
     public void DevLog_Rotates_WhenExceedingLimit()
     {
         var root = new RootContext(_dir);

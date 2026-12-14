@@ -127,10 +127,11 @@ DBDevCenter.exe repair-paths          修复搬家后的路径配置
 - 修复前必须停止全部组件（运行中改 `datadir` / `path.data` 有数据风险）；修复会清理 `run\*.pid` 与旧的 `*-launch.cmd`。
 - 已验证流程：停止全部 → 复制整个运行时到新路径 → `status` 看到“根路径待修复” → `repair-paths` → 组件从新路径正常启动。`status` 只读查看，`stop` 始终允许（避免“要修复必须先停、但停被拒绝”的死锁）。
 - 根目录外状态：Erlang cookie 已实测通过 `RABBITMQ_ERLANG_COOKIE` 收敛到 `app\erlang-cookie\.erlang.cookie`，本程序启停时以该值为准；`%USERPROFILE%\.erlang.cookie` 可能仍被 Erlang 维护，旧脚本直启时读它，两处应保持一致。桌面/任务栏快捷方式属于用户外壳，不入仓。
+- **同机多个环境**：RabbitMQ 默认节点名是 `rabbit@localhost`，同一台机器上第二个同名节点会因 epmd 冲突直接启动失败。新安装会用根路径哈希生成 `rabbit_dbdev_<hash>@localhost`，因此旧的 `C:\Java\DB` 和新的运行时可以同时跑；旧安装如果仍是 `rabbit@localhost`，启动前会快速检查 epmd 并给出明确提示，不再干等 120 秒。切换节点名不会自动迁移 Mnesia 数据，旧队列仍在旧节点名对应的数据目录里。
 
 ## 测试
 
-- `dotnet test`：30 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、状态文件损坏识别、catalog 校验。
+- `dotnet test`：31 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、RabbitMQ 独立节点名、状态文件损坏识别、catalog 校验。
 - 隔离运行时 `runtime\test-runtime`：四个组件均已安装并完成启停/配置/搬家验证，可直接试用；该目录已 gitignore，可随时删除。
 - 端到端已覆盖：本地 zip 安装（Redis/MySQL/Erlang+RabbitMQ/ES）、冒烟验证、修复保留配置、GUI 首页/中间件页启停、单实例与托盘唤起、每组件配置保存、搬家修复、分发包在空目录自举。
 

@@ -147,6 +147,10 @@ public static class Templates
     {
         Directory.CreateDirectory(Path.Combine(root.DataDir, "rabbitmq"));
         Directory.CreateDirectory(Path.Combine(root.LogsDir, "rabbitmq"));
+        // 同一台机器可能有多个绿色环境（例如旧的 C:\Java\DB 和当前目录）。
+        // RabbitMQ 默认都用 rabbit@localhost，会因 epmd 节点重名而启动失败；
+        // 这里用根路径的稳定哈希生成每个环境独有的节点名。
+        var nodeName = $"rabbit_dbdev_{root.StableHash()}@localhost";
         Write(root.Combine("rabbitmq", "rabbitmq.conf"), """
             # RabbitMQ local dev/test (green portable; paths derived, not hardcoded)
             # Loaded via RABBITMQ_CONFIG_FILE in rabbitmq\rabbitmq-env-conf.bat.
@@ -181,7 +185,7 @@ public static class Templates
             log.console.level = warning
             """, overwrite);
         Write(root.Combine("rabbitmq", "enabled_plugins"), "[rabbitmq_management].\n", overwrite);
-        Write(root.Combine("rabbitmq", "rabbitmq-env-conf.bat"), """
+        Write(root.Combine("rabbitmq", "rabbitmq-env-conf.bat"), $$"""
             @echo off
             REM RabbitMQ green-portable environment.
             REM All paths are derived from this file's own location (%~dp0 = rabbitmq\),
@@ -192,7 +196,7 @@ public static class Templates
             for %%F in ("%~dp0..\logs\rabbitmq") do set "RABBITMQ_LOG_BASE=%%~fF"
             for %%F in ("%~dp0rabbitmq") do set "RABBITMQ_CONFIG_FILE=%%~fF"
             for %%F in ("%~dp0enabled_plugins") do set "RABBITMQ_ENABLED_PLUGINS_FILE=%%~fF"
-            set RABBITMQ_NODENAME=rabbit@localhost
+            set RABBITMQ_NODENAME={{nodeName}}
             set ERL_EPMD_ADDRESS=127.0.0.1
             """, overwrite);
     }

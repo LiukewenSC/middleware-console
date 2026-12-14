@@ -276,6 +276,57 @@ public sealed class Supervisor
 
     // ------------------------------------------------------------ 启动
 
+    /// <summary>从 env-conf 读取当前运行时的 RabbitMQ 节点名。</summary>
+    private string RabbitNodeName()
+    {
+        try
+        {
+            var env = Path.Combine(_root.RootPath, "rabbitmq", "rabbitmq-env-conf.bat");
+            if (File.Exists(env))
+            {
+                foreach (var line in File.ReadAllLines(env))
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(line,
+                        @"^\s*set\s+RABBITMQ_NODENAME=(\S+)",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (m.Success) return m.Groups[1].Value.Trim();
+                }
+            }
+        }
+        catch { }
+        return "rabbit@localhost";
+    }
+
+    /// <summary>
+    /// RabbitMQ 启动前检查 epmd 里是否已有同名节点。同机多个绿色环境默认都用
+    /// rabbit@localhost，第二个会直接 duplicate_node_name 退出；这里快速报错，
+    /// 避免面板一直等到 120 秒超时。
+    /// </summary>
+    private async Task EnsureRabbitNodeAvailableAsync(ComponentDescriptor d, CancellationToken ct)
+    {
+        if (d.Id != "rabbitmq") return;
+        var node = RabbitNodeName();
+        var local = node.Split('@')[0];
+        var erlangHome = Path.Combine(_root.RootPath, "erlang");
+        if (!Directory.Exists(erlangHome)) return;
+        var epmd = Directory.EnumerateFiles(erlangHome, "epmd.exe", SearchOption.AllDirectories).FirstOrDefault();
+        if (epmd is null) return;
+
+        var (code, output) = await Proc.RunAsync(Proc.Hidden(epmd, ["-names"]), 10000, ct);
+        if (code != 0) return;
+        foreach (var raw in output.Split('\n'))
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(raw.Trim(),
+                @"^name\s+(\S+)\s+at\s+port\s+(\d+)");
+            if (!m.Success) continue;
+            if (!string.Equals(m.Groups[1].Value, local, StringComparison.OrdinalIgnoreCase)) continue;
+            throw new SupervisorException(
+                $"RabbitMQ 节点 {node} 已被另一个 Erlang 节点占用（epmd 端口 4369，分布端口 {m.Groups[2].Value}）。\r\n" +
+                "通常是另一个绿色环境（例如 C:\\Java\\DB）的 RabbitMQ 还在运行。\r\n" +
+                "请先停止那个环境的 RabbitMQ；新安装的环境会自动使用基于根目录生成的独立节点名。");
+        }
+    }
+
     private string CookieValue()
     {
         var dir = Path.Combine(_root.AppDir, "erlang-cookie");
@@ -374,7 +425,9 @@ public sealed class Supervisor
             case StartKind.RabbitLaunchCmd:
             {
                 var launcher = WriteRabbitLaunchCmd();
-                Proc.StartDetached(ComSpec(), ["/c", launcher], d.DirPath(_root));
+                // 不要把 CWD 设在 rabbitmq\：RabbitMQ 启动的 epmd 会常驻并继承这个 CWD，
+                // 导致以后无法删除/替换 rabbitmq 程序目录。启动器内部全是绝对路径。
+                Proc.StartDetached(ComSpec(), ["/c", launcher], _root.RootPath);
                 break;
             }
             case StartKind.ElasticSearchLaunchCmd:
@@ -419,6 +472,8 @@ public sealed class Supervisor
             if (snap.Runtime == RuntimeState.Running) return;
             if (!File.Exists(d.ExePath(_root)))
                 throw new SupervisorException($"{d.Name} 未安装");
+
+            await EnsureRabbitNodeAvailableAsync(d, cts.Token);
 
             SetOp(id, RuntimeState.Starting, cts);
             progress?.Report(new OperationProgress(id, "starting", $"正在启动 {d.Name}..."));

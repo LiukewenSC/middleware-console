@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace DBDevCenter.Core;
 
 /// <summary>
@@ -70,6 +73,16 @@ public sealed class RootContext
         var r = Normalize(RootPath);
         return p.Equals(r, StringComparison.OrdinalIgnoreCase) ||
                p.StartsWith(r + "\\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 由根路径派生的稳定短哈希（跨进程/重启一致），用于生成该运行时独有的
+    /// RabbitMQ 节点名，避免同一台机器上多个绿色环境互相抢 `rabbit@localhost`。
+    /// </summary>
+    public string StableHash(int hexLength = 8)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(Normalize(RootPath).ToLowerInvariant()));
+        return Convert.ToHexString(bytes)[..hexLength].ToLowerInvariant();
     }
 }
 
