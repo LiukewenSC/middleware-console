@@ -152,7 +152,7 @@ public static class Proc
     /// 隐藏、脱离、且不继承任何句柄地启动组件。
     /// bInheritHandles=false 很关键：否则 CLI 的输出重定向文件会被 mysqld 等长驻进程继承并锁住。
     /// </summary>
-    public static void StartDetached(string fileName, IReadOnlyList<string> args, string? workingDirectory = null)
+    public static int StartDetached(string fileName, IReadOnlyList<string> args, string? workingDirectory = null)
     {
         var cmdLine = new System.Text.StringBuilder();
         cmdLine.Append('"').Append(fileName).Append('"');
@@ -161,8 +161,10 @@ public static class Proc
         if (!CreateProcessW(null, cmdLine.ToString(), IntPtr.Zero, IntPtr.Zero, false,
                 CreateNoWindow | CreateUnicodeEnvironment, IntPtr.Zero, workingDirectory, ref si, out var pi))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), $"无法启动进程：{fileName}");
+        var pid = pi.dwProcessId;
         try { CloseHandle(pi.hProcess); } catch { }
         try { CloseHandle(pi.hThread); } catch { }
+        return pid;
     }
 }
 

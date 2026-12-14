@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Force $publishDir, $distDir | Out-Null
 
 Push-Location $repo
 try {
-    dotnet publish "src\MiddlewareConsole\MiddlewareConsole.csproj" -c $Configuration -o $publishDir --nologo
+    dotnet publish "src\MiddlewareConsole\MiddlewareConsole.csproj" -c $Configuration -o $publishDir --nologo "-p:Version=$Version"
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
     $exe = Join-Path $publishDir "MiddlewareConsole.exe"

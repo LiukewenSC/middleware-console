@@ -48,6 +48,13 @@ public static class CliRunner
             Console.WriteLine("请先执行：MiddlewareConsole.exe repair-paths（如组件仍在运行，先执行 stop all）");
             return 1;
         }
+        if (engine.State.SchemaTooNew &&
+            action is ("start" or "restart" or "install" or "repair" or "remove" or "repair-paths"))
+        {
+            Console.WriteLine($"state.json schema={engine.State.Schema} 高于当前支持的 {AppState.CurrentSchema}，已进入只读模式，拒绝修改：{action}");
+            Console.WriteLine("请使用更高版本程序处理该状态文件；status / stop 仍可使用");
+            return 1;
+        }
 
         try
         {
@@ -203,17 +210,23 @@ public static class CliRunner
     private static async Task<IReadOnlyList<(string Id, bool Ok, string Message)>> RestartAllAsync(
         AppEngine engine, IProgress<OperationProgress> progress, CancellationToken ct)
     {
-        var results = new List<(string, bool, string)>();
         var stop = await engine.Supervisor.StopAllAsync(progress, ct);
-        results.AddRange(stop.Where(r => !r.Ok));
-        var start = await engine.Supervisor.StartAllAsync(progress, ct);
-        results.AddRange(start);
-        // 成功条目合并输出由调用方按结果列表打印；这里补齐停止成功的组件为已重启。
+        var stopFailures = stop
+            .Where(r => !r.Ok)
+            .ToDictionary(r => r.Id, r => r.Message, StringComparer.OrdinalIgnoreCase);
+        var failedStopIds = stopFailures.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var start = await engine.Supervisor.StartAllAsync(progress, ct, failedStopIds);
+        var startMap = start.ToDictionary(r => r.Id, r => r, StringComparer.OrdinalIgnoreCase);
+
         var merged = new List<(string, bool, string)>();
         foreach (var id in Descriptors.StartOrder)
         {
-            var s = start.FirstOrDefault(r => r.Id == id);
-            merged.Add(s == default ? (id, false, "未启动") : s);
+            if (stopFailures.TryGetValue(id, out var stopMessage))
+                merged.Add((id, false, $"停止失败，未重启：{stopMessage}"));
+            else if (startMap.TryGetValue(id, out var s))
+                merged.Add(s);
+            else
+                merged.Add((id, false, "未启动"));
         }
         return merged;
     }
@@ -230,6 +243,14 @@ public static class CliRunner
             Console.WriteLine($"  [WARN] 组件清单加载失败（使用内置默认清单）：{engine.CatalogError}");
         if (engine.PathPlan.Count > 0 || engine.RootMoved)
             Console.WriteLine($"  [WARN] 根路径待修复：{engine.PathPlan.Count} 项配置（repair-paths）");
+        if (engine.State.SchemaTooNew)
+            Console.WriteLine($"  [WARN] state.json schema={engine.State.Schema} 高于支持的 {AppState.CurrentSchema}：只读保护，不会覆盖原文件");
+        if (engine.Config.HasErrors)
+        {
+            Console.WriteLine($"  [WARN] 配置存在 {engine.Config.Errors.Count} 项错误：");
+            foreach (var kv in engine.Config.Errors)
+                Console.WriteLine($"    {kv.Key}: {kv.Value}");
+        }
 
         long totalMem = 0;
         var running = 0;

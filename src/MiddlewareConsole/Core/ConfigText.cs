@@ -13,7 +13,7 @@ public enum ConfigFormat
 
 /// <summary>
 /// 配置文本的保真模型：保留注释、顺序、缩进、行内注释、编码/BOM 与换行风格，
-/// 只替换目标键的值部分；键缺失时追加到文件末尾的托管块。
+/// 只替换目标键的值部分；键缺失时追加到托管块（INI 会写回对应 section）。
 /// </summary>
 public sealed class ConfigDocument
 {
@@ -126,8 +126,17 @@ public sealed class ConfigDocument
                     if (key.Length == 0) continue;
                     var vs = eq + 1;
                     while (vs < line.Length && (line[vs] == ' ' || line[vs] == '\t')) vs++;
+                    // 值允许包含空格（例如 basedir=C:/My Projects/mysql）；
+                    // 只有空白后的 # / ; 才视为行内注释。
                     var ve = vs;
-                    while (ve < line.Length && !char.IsWhiteSpace(line[ve]) && line[ve] != '#' && line[ve] != ';') ve++;
+                    while (ve < line.Length)
+                    {
+                        if ((line[ve] == '#' || line[ve] == ';') &&
+                            (ve == vs || line[ve - 1] == ' ' || line[ve - 1] == '\t'))
+                            break;
+                        ve++;
+                    }
+                    while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t')) ve--;
                     result.Add(new Entry(i, key, vs, ve - vs, section));
                     break;
                 }
@@ -183,7 +192,21 @@ public sealed class ConfigDocument
         while (j < line.Length && char.IsWhiteSpace(line[j])) j++;
         if (j >= line.Length) return (key, start, i - start, j, 0);
         var k = j;
-        while (k < line.Length && !char.IsWhiteSpace(line[k])) k++;
+        if (line[j] == '"')
+        {
+            // Redis 的带引号路径可以包含空格：logfile "C:/My Projects/logs/redis.log"
+            k = j + 1;
+            while (k < line.Length)
+            {
+                if (line[k] == '\\' && k + 1 < line.Length) { k += 2; continue; }
+                if (line[k] == '"') { k++; break; }
+                k++;
+            }
+        }
+        else
+        {
+            while (k < line.Length && !char.IsWhiteSpace(line[k])) k++;
+        }
         return (key, start, i - start, j, k - j);
     }
 
@@ -232,7 +255,7 @@ public sealed class ConfigDocument
         var hits = Find(key, section);
         if (hits.Count == 0)
         {
-            AppendManaged(key, encodedValue);
+            AppendManaged(key, encodedValue, section);
             return;
         }
         var targets = allOccurrences ? hits : hits.Take(1).ToList();
@@ -244,9 +267,48 @@ public sealed class ConfigDocument
         }
     }
 
-    private void AppendManaged(string key, string encodedValue)
+    private void AppendManaged(string key, string encodedValue, string? section = null)
     {
         const string header = "# --- managed by MiddlewareConsole (values below are edited by the UI) ---";
+
+        if (Format == ConfigFormat.Ini && !string.IsNullOrEmpty(section))
+        {
+            // INI 的键有 section 语义：缺键必须写回对应段，不能直接追加到文件末尾的 [client] 下。
+            var headerIndex = -1;
+            for (var i = 0; i < Lines.Count; i++)
+            {
+                var trimmed = Lines[i].TrimStart();
+                if (!trimmed.StartsWith('[') || !trimmed.Contains(']')) continue;
+                var name = trimmed[1..trimmed.IndexOf(']')].Trim();
+                if (string.Equals(name, section, StringComparison.OrdinalIgnoreCase))
+                {
+                    headerIndex = i;
+                    break;
+                }
+            }
+
+            if (headerIndex >= 0)
+            {
+                var insertAt = Lines.Count;
+                for (var i = headerIndex + 1; i < Lines.Count; i++)
+                {
+                    if (Lines[i].TrimStart().StartsWith('[')) { insertAt = i; break; }
+                }
+                var block = new List<string>();
+                if (!Lines.Any(l => l.Contains(header, StringComparison.Ordinal))) block.Add(header);
+                block.Add($"{key}={encodedValue}");
+                Lines.InsertRange(insertAt, block);
+            }
+            else
+            {
+                Lines.Add($"[{section}]");
+                if (!Lines.Contains(header)) Lines.Add(header);
+                Lines.Add($"{key}={encodedValue}");
+            }
+            EndsWithNewline = true;
+            return;
+        }
+
         if (!Lines.Contains(header)) Lines.Add(header);
         Lines.Add(Format switch
         {

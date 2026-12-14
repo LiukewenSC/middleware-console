@@ -38,6 +38,8 @@ public sealed class RootManager
         {
             foreach (var pk in svc.PathKeys)
             {
+                var configPath = Path.Combine(_root.RootPath, pk.FileRel.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(configPath)) continue;
                 var doc = _config.GetDocument(pk.FileRel, pk.Format);
                 if (doc is null) continue;
                 var raw = _config.GetPathValue(pk);

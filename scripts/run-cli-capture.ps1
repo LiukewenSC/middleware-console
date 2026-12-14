@@ -11,11 +11,31 @@ param(
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+function ConvertTo-QuotedArgument([string]$arg) {
+    if ($null -eq $arg -or $arg.Length -eq 0) { return '""' }
+    if ($arg -notmatch '[\s"]') { return $arg }
+    $escaped = [regex]::Replace($arg, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
 $outFile = [System.IO.Path]::GetTempFileName()
 $errFile = [System.IO.Path]::GetTempFileName()
 try {
-    $p = Start-Process -FilePath (Resolve-Path $Exe).Path -ArgumentList $CliArgs -Wait -PassThru `
-        -RedirectStandardOutput $outFile -RedirectStandardError $errFile -WindowStyle Hidden
+    $argLine = ''
+    if ($null -ne $CliArgs -and $CliArgs.Length -gt 0) {
+        $argLine = ($CliArgs | ForEach-Object { ConvertTo-QuotedArgument $_ }) -join ' '
+    }
+    $startParams = @{
+        FilePath = (Resolve-Path $Exe).Path
+        Wait = $true
+        PassThru = $true
+        RedirectStandardOutput = $outFile
+        RedirectStandardError = $errFile
+        WindowStyle = 'Hidden'
+    }
+    if ($argLine.Length -gt 0) { $startParams.ArgumentList = $argLine }
+    $p = Start-Process @startParams
     $out = [System.IO.File]::ReadAllText($outFile, [System.Text.Encoding]::UTF8)
     $err = [System.IO.File]::ReadAllText($errFile, [System.Text.Encoding]::UTF8)
     if ($out.Length -gt 0) { [Console]::Out.Write($out) }

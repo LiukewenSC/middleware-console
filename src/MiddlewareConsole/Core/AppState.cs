@@ -14,6 +14,7 @@ public sealed class AppState
     public Dictionary<string, ComponentRegistration> Components { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     [JsonIgnore] public bool IsCorrupt { get; set; }
+    [JsonIgnore] public bool SchemaTooNew { get; set; }
     [JsonIgnore] public string? CorruptReason { get; set; }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -35,8 +36,8 @@ public sealed class AppState
             if (state is null) throw new JsonException("state.json 内容为空");
             if (state.Schema > CurrentSchema)
             {
-                // 未来 schema：标记为损坏，等待扫描重建，但不覆盖原文件。
-                state.IsCorrupt = true;
+                // 未来 schema：只读保护，绝不覆盖原文件，等待更高版本程序处理。
+                state.SchemaTooNew = true;
                 state.CorruptReason = $"state.json schema={state.Schema} 高于支持的 {CurrentSchema}";
             }
             state.Components ??= new Dictionary<string, ComponentRegistration>(StringComparer.OrdinalIgnoreCase);
@@ -50,6 +51,9 @@ public sealed class AppState
 
     public void Save(RootContext root)
     {
+        if (SchemaTooNew)
+            throw new InvalidOperationException(
+                $"state.json schema={Schema} 高于当前支持的 {CurrentSchema}，拒绝覆盖该文件");
         Schema = CurrentSchema;
         var json = JsonSerializer.Serialize(this, JsonOptions);
         AtomicFile.WriteText(StateFile(root), json, new UTF8Encoding(false));

@@ -19,6 +19,7 @@ public sealed class MainForm : Form
     private bool _exiting;
     private bool _refreshing;
     private bool _startupChecked;
+    private bool _provisioning;
 
     private ComponentSnapshot[] _snapshots = [];
     private readonly Dictionary<string, HomeCardUi> _homeCards = new(StringComparer.OrdinalIgnoreCase);
@@ -413,6 +414,7 @@ public sealed class MainForm : Form
 
     private async Task OnHomeActionAsync(string id)
     {
+        if (BlockedByProvisioning()) return;
         var snap = _engine.Supervisor.SnapshotOf(id);
         if (snap.IsBusy)
         {
@@ -917,6 +919,7 @@ public sealed class MainForm : Form
             ui.Action.Kind = ButtonKind.Primary;
             ui.Action.Enabled = !_engine.ReadOnly;
         }
+        if (_provisioning) ui.Action.Enabled = false;
     }
 
     private void UpdateComponentPage(ComponentSnapshot snap, ComponentPageUi ui)
@@ -940,18 +943,19 @@ public sealed class MainForm : Form
             : 30 + 28 + 36;
 
         var busy = snap.IsBusy;
+        var locked = busy || _provisioning;
         var ro = _engine.ReadOnly;
-        ui.Start.Enabled = !ro && !busy && installed && snap.Runtime == RuntimeState.Stopped;
-        ui.Stop.Enabled = !busy && snap.Runtime == RuntimeState.Running;
-        ui.Restart.Enabled = !ro && !busy && snap.Runtime == RuntimeState.Running;
-        ui.Install.Enabled = !ro && !busy && !installed;
-        ui.Repair.Enabled = !ro && !busy && installed && snap.Install != InstallState.NotInstalled;
-        ui.Remove.Enabled = !ro && !busy && installed;
-        ui.Save.Enabled = !ro && !busy && installed;
-        ui.SaveRestart.Enabled = !ro && !busy && installed;
+        ui.Start.Enabled = !ro && !locked && installed && snap.Runtime == RuntimeState.Stopped;
+        ui.Stop.Enabled = !locked && snap.Runtime == RuntimeState.Running;
+        ui.Restart.Enabled = !ro && !locked && snap.Runtime == RuntimeState.Running;
+        ui.Install.Enabled = !ro && !locked && !installed;
+        ui.Repair.Enabled = !ro && !locked && installed && snap.Install != InstallState.NotInstalled;
+        ui.Remove.Enabled = !ro && !locked && installed;
+        ui.Save.Enabled = !ro && !locked && installed;
+        ui.SaveRestart.Enabled = !ro && !locked && installed;
         ui.Copy.Enabled = installed;
         ui.OpenConfig.Enabled = installed;
-        foreach (var input in ui.Inputs.Values) input.Enabled = !ro && !busy && installed;
+        foreach (var input in ui.Inputs.Values) input.Enabled = !ro && !locked && installed;
         ui.Estimate.Text = installed
             ? $"预计空闲占用 ~{EstimateComponentMB(ui):N0} MB（本机 {AppEngine.MachineMemoryMB():N0} MB）"
             : "未安装";
@@ -1016,12 +1020,34 @@ public sealed class MainForm : Form
     {
         if (!_componentPages.TryGetValue(id, out var ui)) return;
         var d = ui.Descriptor;
-        ui.Diagnostics.Text = File.Exists(d.ExePath(_engine.Root))
-            ? _engine.Supervisor.LogTail(d)
-            : "组件尚未安装。";
+        var installed = File.Exists(d.ExePath(_engine.Root));
+        var errors = _engine.Config.ErrorsForComponent(d)
+            .Select(kv => $"{kv.Key}: {kv.Value}")
+            .ToList();
+        var parts = new List<string>();
+        if (errors.Count > 0)
+            parts.Add("配置错误：\r\n" + string.Join("\r\n", errors));
+        if (installed)
+            parts.Add((errors.Count > 0 ? "最近日志：\r\n" : "") + _engine.Supervisor.LogTail(d));
+        else if (errors.Count == 0)
+            parts.Add("组件尚未安装。");
+        ui.Diagnostics.Text = string.Join("\r\n\r\n", parts);
     }
 
     // ================================================================ 操作
+
+    private bool BlockedByProvisioning()
+    {
+        if (!_provisioning) return false;
+        SetStatus("正在执行安装/修复/移除操作，请稍候...", Theme.Amber);
+        return true;
+    }
+
+    private void SetProvisioning(bool value)
+    {
+        _provisioning = value;
+        RefreshUi();
+    }
 
     private Progress<OperationProgress> MakeProgress() => new(p =>
     {
@@ -1038,6 +1064,7 @@ public sealed class MainForm : Form
 
     private async Task RunLifecycleAsync(string id, string action)
     {
+        if (BlockedByProvisioning()) return;
         var progress = MakeProgress();
         try
         {
@@ -1060,6 +1087,7 @@ public sealed class MainForm : Form
 
     private async Task RunStartAllAsync()
     {
+        if (BlockedByProvisioning()) return;
         var progress = MakeProgress();
         try
         {
@@ -1072,6 +1100,11 @@ public sealed class MainForm : Form
                 Dialogs.Warning(this, "全部启动完成（部分失败）", $"成功 {ok}/{results.Count}。\r\n" + string.Join("\r\n", failed));
             RefreshUi();
         }
+        catch (OperationCanceledException)
+        {
+            SetStatus("全部启动已取消", Theme.Amber);
+            RefreshUi();
+        }
         catch (Exception ex)
         {
             Dialogs.Error(this, "全部启动失败", ex.Message);
@@ -1080,6 +1113,7 @@ public sealed class MainForm : Form
 
     private async Task RunStopAllAsync()
     {
+        if (BlockedByProvisioning()) return;
         var progress = MakeProgress();
         try
         {
@@ -1092,6 +1126,11 @@ public sealed class MainForm : Form
                 Dialogs.Warning(this, "全部停止未完全完成", $"仍在运行 {stillRunning} 个。\r\n" + string.Join("\r\n", failed));
             RefreshUi();
         }
+        catch (OperationCanceledException)
+        {
+            SetStatus("全部停止已取消", Theme.Amber);
+            RefreshUi();
+        }
         catch (Exception ex)
         {
             Dialogs.Error(this, "全部停止失败", ex.Message);
@@ -1100,6 +1139,7 @@ public sealed class MainForm : Form
 
     private async Task RunInstallChoiceAsync(string id)
     {
+        if (BlockedByProvisioning()) return;
         var d = Descriptors.ById(id)!;
         var choice = Dialogs.Choose(this, $"安装 {d.Name}",
             "可以在线下载并校验，也可以使用本地 zip（断网或已有安装包时）。",
@@ -1110,6 +1150,7 @@ public sealed class MainForm : Form
 
     private async Task RunRepairChoiceAsync(string id)
     {
+        if (BlockedByProvisioning()) return;
         var d = Descriptors.ById(id)!;
         var choice = Dialogs.Choose(this, $"修复 {d.Name}",
             "修复会重新落位程序文件并保留数据与配置；可在线下载，也可使用本地 zip。",
@@ -1120,6 +1161,7 @@ public sealed class MainForm : Form
 
     private async Task RunInstallAsync(string id, bool local, bool repair = false)
     {
+        if (BlockedByProvisioning()) return;
         var d = Descriptors.ById(id)!;
         string? localPath = null;
         if (local)
@@ -1153,27 +1195,33 @@ public sealed class MainForm : Form
         }
 
         // 安装/修复会替换程序目录，运行中必须先停止，避免文件被占用或数据风险。
-        if (_engine.Supervisor.SnapshotOf(id).Runtime == RuntimeState.Running)
+        var needStop = _engine.Supervisor.SnapshotOf(id).Runtime == RuntimeState.Running;
+        if (needStop)
         {
             var stopChoice = Dialogs.Choose(this, "需要先停止",
                 $"{d.Name} 正在运行。安装/修复会替换程序文件，需要先停止组件。",
                 ["停止并继续", "取消"]);
             if (stopChoice is null || stopChoice == "取消") return;
-            try
-            {
-                await _engine.Supervisor.StopAsync(id);
-                RefreshUi();
-            }
-            catch (Exception ex)
-            {
-                ShowOpError(id, ex);
-                return;
-            }
         }
 
-        var progress = MakeProgress();
+        SetProvisioning(true);
         try
         {
+            if (needStop)
+            {
+                try
+                {
+                    await _engine.Supervisor.StopAsync(id);
+                    RefreshUi();
+                }
+                catch (Exception ex)
+                {
+                    ShowOpError(id, ex);
+                    return;
+                }
+            }
+
+            var progress = MakeProgress();
             SetStatus($"正在安装 {d.Name}...", Theme.Muted);
             var result = await _engine.Provisioner.InstallAsync(id, new InstallOptions(localPath, repair), progress);
             _engine.RegisterResult(id, result);
@@ -1190,14 +1238,24 @@ public sealed class MainForm : Form
             RefreshUi();
             Dialogs.Warning(this, "已安装但未通过验证", ex.Message + "\r\n\r\n可点击“修复”重试，或查看日志诊断。");
         }
+        catch (OperationCanceledException)
+        {
+            SetStatus($"{d.Name} 安装操作已取消", Theme.Amber);
+            RefreshUi();
+        }
         catch (Exception ex)
         {
             ShowOpError(id, ex);
+        }
+        finally
+        {
+            SetProvisioning(false);
         }
     }
 
     private async Task SaveComponentAsync(string id, bool restart)
     {
+        if (BlockedByProvisioning()) return;
         if (!_componentPages.TryGetValue(id, out var ui)) return;
         if (_engine.ReadOnly)
         {
@@ -1212,11 +1270,18 @@ public sealed class MainForm : Form
         }
 
         var running = _engine.Supervisor.SnapshotOf(id).Runtime == RuntimeState.Running;
+        var changesPort = changes.Any(c => Descriptors.ManagedKey(c.KeyId)?.Kind is "Port" or "HostPort");
+        if (running && !restart && changesPort)
+        {
+            Dialogs.Warning(this, "需要重启", $"{ui.Descriptor.Name} 正在运行，修改端口需要重启后生效，请点击“保存并重启”。");
+            return;
+        }
         var progress = MakeProgress();
         try
         {
             await _engine.SaveConfigAsync(changes, restart, progress);
             LoadComponentConfig(id, reload: true);
+            LoadDiagnostics(id);
             RefreshUi();
             if (!restart && running)
             {
@@ -1266,9 +1331,11 @@ public sealed class MainForm : Form
 
     private async Task RunRemoveAsync(string id)
     {
+        if (BlockedByProvisioning()) return;
         var d = Descriptors.ById(id)!;
         var options = ShowRemoveDialog(d);
         if (options is null) return;
+        SetProvisioning(true);
         try
         {
             SetStatus($"正在移除 {d.Name}...", Theme.Muted);
@@ -1282,9 +1349,18 @@ public sealed class MainForm : Form
             Dialogs.Info(this, "移除完成",
                 $"{d.Name} 程序已移除。" + (options.Value.DeleteData ? "" : $"\r\n数据已保留：{d.DataPath(_engine.Root)}"));
         }
+        catch (OperationCanceledException)
+        {
+            SetStatus($"{d.Name} 移除已取消", Theme.Amber);
+            RefreshUi();
+        }
         catch (Exception ex)
         {
             ShowOpError(id, ex);
+        }
+        finally
+        {
+            SetProvisioning(false);
         }
     }
 
@@ -1426,7 +1502,20 @@ public sealed class MainForm : Form
         sb.AppendLine($"组件清单：{Catalog.CatalogFile(_engine.Root)}（条目 {_engine.Catalog.Components.Count}）");
         if (_engine.CatalogError is not null) sb.AppendLine($"清单加载错误（已回退内置默认清单）：{_engine.CatalogError}");
         sb.AppendLine($"Erlang cookie（收敛位置）：{_engine.Supervisor.ErlangCookieFile}");
-        if (_engine.State.IsCorrupt) sb.AppendLine($"state.json 损坏已重建登记：{_engine.State.CorruptReason}");
+        if (_engine.Config.HasErrors)
+        {
+            sb.AppendLine("配置解析/校验错误：");
+            foreach (var kv in _engine.Config.Errors)
+                sb.AppendLine($"  {kv.Key}: {kv.Value}");
+        }
+        else
+        {
+            sb.AppendLine("配置校验：正常。");
+        }
+        if (_engine.State.SchemaTooNew)
+            sb.AppendLine($"state.json 版本过高（schema={_engine.State.Schema}，支持 {AppState.CurrentSchema}）：只读保护，不会覆盖该文件。{_engine.State.CorruptReason}");
+        else if (_engine.State.IsCorrupt)
+            sb.AppendLine($"state.json 损坏已重建登记：{_engine.State.CorruptReason}");
         if (_settingsInfo is not null) _settingsInfo.Text = sb.ToString();
     }
 
@@ -1465,8 +1554,14 @@ public sealed class MainForm : Form
         foreach (var d in Descriptors.Services) LoadComponentConfig(d.Id, reload: false);
         OnNavChanged();
         _timer.Start();
-        CheckPathPlanOnStartup();
-        CheckConstraintsOnStartup();
+        if (_engine.State.SchemaTooNew)
+            CheckStateSchemaOnStartup();
+        else
+        {
+            CheckPathPlanOnStartup();
+            CheckConstraintsOnStartup();
+        }
+        CheckConfigErrorsOnStartup();
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1596,5 +1691,24 @@ public sealed class MainForm : Form
                 string.Join("\r\n", constraints.Errors) + "\r\n\r\n程序进入只读模式：无法安装、保存配置或启动。请把程序放到可写目录后重新启动。");
             RefreshUi();
         }
+    }
+
+    private void CheckStateSchemaOnStartup()
+    {
+        _engine.ReadOnly = true;
+        SetStatus("state.json 版本过高，已进入只读模式", Theme.Red);
+        Dialogs.Error(this, "状态文件版本过高",
+            $"app\\state.json 由更高版本（schema={_engine.State.Schema}）生成，当前程序仅支持 schema={AppState.CurrentSchema}。\r\n\r\n" +
+            "为避免覆盖该文件，程序进入只读模式：不能启动、安装、修复、移除或保存配置（停止组件、查看日志仍可用）。");
+        RefreshUi();
+    }
+
+    private void CheckConfigErrorsOnStartup()
+    {
+        if (!_engine.Config.HasErrors) return;
+        SetStatus("配置存在错误，请查看组件诊断或设置页", Theme.Red);
+        var lines = _engine.Config.Errors.Select(kv => $"{kv.Key}: {kv.Value}").ToList();
+        Dialogs.Warning(this, "配置存在问题",
+            "以下配置项解析失败或值无效，相关组件可能无法启动：\r\n\r\n" + string.Join("\r\n", lines));
     }
 }

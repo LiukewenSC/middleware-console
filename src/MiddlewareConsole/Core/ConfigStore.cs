@@ -16,6 +16,24 @@ public sealed class ConfigStore
 
     public bool HasErrors => _errors.Count > 0;
 
+    /// <summary>按组件筛选配置错误（键 id 或该组件的配置文件路径）。</summary>
+    public IEnumerable<KeyValuePair<string, string>> ErrorsForComponent(ComponentDescriptor component)
+    {
+        foreach (var kv in _errors)
+        {
+            var byKey = Descriptors.ManagedKey(kv.Key);
+            if (byKey is not null)
+            {
+                if (string.Equals(byKey.ComponentId, component.Id, StringComparison.OrdinalIgnoreCase))
+                    yield return kv;
+                continue;
+            }
+            var rel = kv.Key.Replace('\\', '/');
+            if (rel.StartsWith(component.DirName + "/", StringComparison.OrdinalIgnoreCase))
+                yield return kv;
+        }
+    }
+
     private string Abs(string rel) => Path.Combine(_root.RootPath, rel.Replace('/', Path.DirectorySeparatorChar));
 
     public ConfigDocument? GetDocument(string fileRel, ConfigFormat format, bool reload = false)
@@ -24,10 +42,15 @@ public sealed class ConfigStore
         if (!reload && _docs.TryGetValue(key, out var cached)) return cached;
         try
         {
+            if (!File.Exists(Abs(fileRel))) return null;
             var doc = ConfigDocument.Load(Abs(fileRel), format);
             _docs[key] = doc;
-            _errors.Remove(key.Replace('\\', '/'));
+            _errors.Remove(key);
             return doc;
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
         }
         catch (Exception ex)
         {
@@ -43,23 +66,77 @@ public sealed class ConfigStore
         _errors.Clear();
         foreach (var svc in Descriptors.Services)
         {
+            var installed = File.Exists(svc.ExePath(_root));
             foreach (var key in svc.ManagedKeys)
+            {
+                if (!File.Exists(Abs(key.FileRel)))
+                {
+                    if (installed) _errors[key.FileRel] = "配置文件不存在";
+                    continue;
+                }
                 GetDocument(key.FileRel, key.Format, reload: true);
+            }
             foreach (var pk in svc.PathKeys)
+            {
+                if (!File.Exists(Abs(pk.FileRel)))
+                {
+                    if (installed) _errors[pk.FileRel] = "配置文件不存在";
+                    continue;
+                }
                 GetDocument(pk.FileRel, pk.Format, reload: true);
+            }
         }
-        // 解码校验：文件在但值非法也算错误，明确暴露而不是用默认值静默启动。
+        // 解码校验：文件在但值非法/越界也算错误，明确暴露而不是用默认值静默启动。
         foreach (var svc in Descriptors.Services)
         {
             foreach (var key in svc.ManagedKeys)
             {
+                if (!File.Exists(Abs(key.FileRel))) continue;
                 var doc = GetDocument(key.FileRel, key.Format);
                 if (doc is null) continue;
-                if (doc.Exists(key.ConfigKey, key.Section)) continue;
-                _errors[key.Id] = "配置缺少键 " + key.ConfigKey;
+                var values = doc.GetAllValues(key.ConfigKey, key.Section);
+                if (values.Count == 0)
+                {
+                    _errors[key.Id] = "配置缺少键 " + key.ConfigKey;
+                    continue;
+                }
+                foreach (var raw in values)
+                {
+                    if (TryDecodeValid(key, raw, out _, out var error)) continue;
+                    _errors[key.Id] = $"配置值无效（{key.ConfigKey}={raw}）：{error}";
+                    break;
+                }
             }
         }
         return _errors.Count;
+    }
+
+    private static bool TryDecodeValid(ManagedKeyDef def, string raw,
+        out double? number, out string? error)
+    {
+        number = null;
+        error = null;
+        var (decodedNumber, decodedOption) = def.Decode(raw);
+        try
+        {
+            if (def.Kind == "Enum")
+            {
+                if (decodedOption is null)
+                    throw new ArgumentException($"值不在允许范围内：{string.Join(" / ", def.Options ?? [])}");
+                def.Validate(0, decodedOption);
+                return true;
+            }
+            if (decodedNumber is null)
+                throw new ArgumentException("无法解析数值");
+            def.Validate(decodedNumber.Value, null);
+            number = decodedNumber;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
     }
 
     public string? GetRaw(string keyId)
@@ -93,8 +170,8 @@ public sealed class ConfigStore
         if (def is null) return null;
         var raw = GetRaw(keyId);
         if (raw is null) return null;
-        var (num, _) = def.Decode(raw);
-        return num is null ? null : (int)Math.Round(num.Value);
+        if (!TryDecodeValid(def, raw, out var num, out _) || num is null) return null;
+        return (int)Math.Round(num.Value);
     }
 
     public string? GetOption(string keyId)
@@ -103,7 +180,7 @@ public sealed class ConfigStore
         if (def is null) return null;
         var raw = GetRaw(keyId);
         if (raw is null) return null;
-        return def.Decode(raw).Option;
+        return TryDecodeValid(def, raw, out _, out _) ? def.Decode(raw).Option : null;
     }
 
     /// <summary>当前托管值快照（keyId -> 原始值），供资源页回显。</summary>
