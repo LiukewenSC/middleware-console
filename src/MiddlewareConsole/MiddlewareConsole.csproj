@@ -7,6 +7,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyName>MiddlewareConsole</AssemblyName>
     <RootNamespace>MiddlewareConsole</RootNamespace>
     <Company>middleware-console</Company>

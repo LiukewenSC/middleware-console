@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>中间件管理 · 图标候选（中间件概念）</title>
+<style>
+  :root {
+    --bg: #eef1f5;
+    --card: #ffffff;
+    --border: #e0e5ec;
+    --text: #20242a;
+    --muted: #6e7680;
+    --green: #1e9650;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 42px 40px 50px; }
+  h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: .2px; }
+  .sub { margin: 0 0 30px; color: var(--muted); font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 20px 18px 18px;
+    box-shadow: 0 8px 22px rgba(20, 30, 40, .06);
+  }
+  .preview { height: 196px; display: flex; align-items: center; justify-content: center; }
+  .tile {
+    width: 166px; height: 166px; border-radius: 38px;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 12px 26px rgba(16, 24, 32, .20);
+    position: relative;
+    overflow: visible;
+  }
+  .tile::after {
+    content: "";
+    position: absolute; inset: 0;
+    border-radius: inherit;
+    background: linear-gradient(160deg, rgba(255,255,255,.20), rgba(255,255,255,0) 45%);
+    pointer-events: none;
+  }
+  .tile img, .tile svg { width: 92px; height: 92px; display: block; position: relative; z-index: 1; }
+  .num {
+    position: absolute; top: -10px; left: -10px; z-index: 2;
+    width: 32px; height: 32px; border-radius: 50%;
+    background: var(--green); color: white;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 15px;
+    box-shadow: 0 3px 8px rgba(0,0,0,.18);
+    border: 2px solid white;
+  }
+  .name { margin-top: 12px; font-size: 15px; font-weight: 700; }
+  .meta { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+  .tile.green { background: linear-gradient(145deg, #2ab56e 0%, #127147 100%); }
+  .tile.navy { background: linear-gradient(145deg, #202b42 0%, #0c111d 100%); }
+  .tile.light { background: linear-gradient(145deg, #ffffff 0%, #eef2f6 100%); border: 1px solid #d8dfe7; }
+  .tile.teal { background: linear-gradient(145deg, #19b3a7 0%, #0b647c 100%); }
+  .tile.blue { background: linear-gradient(145deg, #3b7dc4 0%, #17335c 100%); }
+  .tile.slate { background: linear-gradient(145deg, #37434f 0%, #171e25 100%); }
+  .tile.darkgreen { background: linear-gradient(145deg, #1d8a58 0%, #0b3f2a 100%); }
+  .tile.purple { background: linear-gradient(145deg, #7a68e0 0%, #342878 100%); }
+  .footer { margin-top: 26px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+  .footer b { color: #46505a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>中间件管理 · 图标候选</h1>
+  <p class="sub">这一组强调“多个服务 / 消息 / 连接 / 编排”，而不是单个数据库。选一个数字即可。</p>
+
+  <div class="grid">
+    <div class="card">
+      <div class="preview">
+        <div class="tile green">
+          <span class="num">1</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round" aria-label="Hub topology">
+            <circle cx="12" cy="12" r="2.9" fill="#FFFFFF" stroke="none"/>
+            <circle cx="5" cy="5" r="1.5" fill="#FFFFFF" stroke="none"/>
+            <circle cx="19" cy="5" r="1.5" fill="#FFFFFF" stroke="none"/>
+            <circle cx="5" cy="19" r="1.5" fill="#FFFFFF" stroke="none"/>
+            <circle cx="19" cy="19" r="1.5" fill="#FFFFFF" stroke="none"/>
+            <path d="M9.9 9.9 6.1 6.1M14.1 9.9 17.9 6.1M9.9 14.1 6.1 17.9M14.1 14.1 17.9 17.9"/>
+          </svg>
+        </div>
+      </div>
+      <div class="name">星型拓扑 · 中心调度</div>
+      <div class="meta">自绘 · 无第三方授权<br>一个中心管住多个服务，最直白地表达“中间件管理”</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile navy">
+          <span class="num">2</span>
+          <img src="https://api.iconify.design/tabler/topology-bus.svg?color=%237CFF9E" alt="Bus topology">
+        </div>
+      </div>
+      <div class="name">总线拓扑 · 消息总线</div>
+      <div class="meta">Tabler Icons · MIT<br>一条总线连接多个节点，偏 RabbitMQ/消息中间件气质</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile teal">
+          <span class="num">3</span>
+          <img src="https://api.iconify.design/tabler/topology-ring-3.svg?color=white" alt="Ring topology">
+        </div>
+      </div>
+      <div class="name">环形拓扑 · 服务互联</div>
+      <div class="meta">Tabler Icons · MIT<br>多个服务互相连接，适合表达“一整套开发环境”</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile light">
+          <span class="num">4</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="#14532D" stroke-width="1.6" stroke-linejoin="round" aria-label="Layered middleware">
+            <rect x="5" y="3.5" width="14" height="4" rx="1.4"/>
+            <rect x="2.5" y="10" width="19" height="4" rx="1.4" fill="#1E9650" stroke="#1E9650"/>
+            <rect x="5" y="16.5" width="14" height="4" rx="1.4"/>
+            <circle cx="7.6" cy="12" r="0.85" fill="#FFFFFF" stroke="none"/>
+            <circle cx="12" cy="12" r="0.85" fill="#FFFFFF" stroke="none"/>
+            <circle cx="16.4" cy="12" r="0.85" fill="#FFFFFF" stroke="none"/>
+          </svg>
+        </div>
+      </div>
+      <div class="name">分层中间件 · 中间层高亮</div>
+      <div class="meta">自绘 · 无第三方授权<br>应用层 / 中间件层 / 服务层，概念最准确</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile blue">
+          <span class="num">5</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linejoin="round" aria-label="Orchestrator">
+            <rect x="8" y="8" width="8" height="8" rx="2" fill="#FFFFFF" stroke="none"/>
+            <rect x="3" y="3" width="4.2" height="4.2" rx="1.2"/>
+            <rect x="16.8" y="3" width="4.2" height="4.2" rx="1.2"/>
+            <rect x="3" y="16.8" width="4.2" height="4.2" rx="1.2"/>
+            <rect x="16.8" y="16.8" width="4.2" height="4.2" rx="1.2"/>
+            <path d="M7.2 7.2 9.8 9.8M16.8 7.2 14.2 9.8M7.2 16.8 9.8 14.2M16.8 16.8 14.2 14.2"/>
+          </svg>
+        </div>
+      </div>
+      <div class="name">编排中心 · 四服务节点</div>
+      <div class="meta">自绘 · 无第三方授权<br>中心方块 + 四个服务芯片，像“编排/管理台”</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile purple">
+          <span class="num">6</span>
+          <img src="https://api.iconify.design/lucide/route.svg?color=white" alt="Route">
+        </div>
+      </div>
+      <div class="name">路由网关 · 连接路径</div>
+      <div class="meta">Lucide · ISC<br>请求从入口路由到服务，强调“连接/转发”</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile darkgreen">
+          <span class="num">7</span>
+          <img src="https://api.iconify.design/lucide/waypoints.svg?color=white" alt="Waypoints">
+        </div>
+      </div>
+      <div class="name">多点路由 · 服务编排</div>
+      <div class="meta">Lucide · ISC<br>几个路径节点汇聚到一起，适合“多组件管理”</div>
+    </div>
+
+    <div class="card">
+      <div class="preview">
+        <div class="tile slate">
+          <span class="num">8</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="#B6FF6A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-label="Message queue">
+            <rect x="3.5" y="4.5" width="17" height="4" rx="1.5"/>
+            <rect x="3.5" y="10" width="12.5" height="4" rx="1.5"/>
+            <rect x="3.5" y="15.5" width="8" height="4" rx="1.5"/>
+            <path d="M18 17.5h3.2M20 15.5l2 2-2 2"/>
+          </svg>
+        </div>
+      </div>
+      <div class="name">消息队列 · 流式处理</div>
+      <div class="meta">自绘 · 无第三方授权<br>队列逐步消费，偏 RabbitMQ/异步中间件</div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <b>说明：</b>2/3/6/7 来自 Tabler / Lucide（MIT/ISC，可商用）；1/4/5/8 为自绘。选中的方案会重新绘制成 16/24/32/48/64/128/256 多尺寸 ico，用于 exe、窗口、任务栏和托盘。
+  </div>
+</div>
+</body>
+</html>

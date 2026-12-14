@@ -102,7 +102,7 @@ public sealed class MainForm : Form
         BackColor = Theme.Background;
         Font = Theme.Body;
         AutoScaleMode = AutoScaleMode.Dpi;
-        Icon = SystemIcons.Application;
+        Icon = AppIcon.Load(32);
 
         var root = new TableLayoutPanel
         {
@@ -1432,7 +1432,7 @@ public sealed class MainForm : Form
     {
         _tray = new NotifyIcon
         {
-            Icon = SystemIcons.Application,
+            Icon = AppIcon.Load(32),
             Text = "中间件管理",
             Visible = true,
         };
