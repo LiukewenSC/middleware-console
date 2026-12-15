@@ -163,7 +163,13 @@ public sealed class Catalog
             new CatalogEntry
             {
                 Id = "redis", Version = "8.12.1",
-                Urls = ["https://github.com/redis-windows/redis-windows/releases/download/8.12.1/Redis-8.12.1-Windows-x64-msys2.zip"],
+                // 镜像优先（国内 GitHub 代理）、官方 GitHub 兜底；完整性由 SHA256 校验保证。
+                Urls =
+                [
+                    "https://gh-proxy.com/https://github.com/redis-windows/redis-windows/releases/download/8.12.1/Redis-8.12.1-Windows-x64-msys2.zip",
+                    "https://ghfast.top/https://github.com/redis-windows/redis-windows/releases/download/8.12.1/Redis-8.12.1-Windows-x64-msys2.zip",
+                    "https://github.com/redis-windows/redis-windows/releases/download/8.12.1/Redis-8.12.1-Windows-x64-msys2.zip",
+                ],
                 Sha256 = "4483fe095a9c72f1f2cded83e219a35e24d54edd2b5e36b25474823b5ba92723",
                 SizeBytes = 16071001, UnpackedBytes = 44000000L,
                 StripTopFolder = "Redis-8.12.1-Windows-x64-msys2",
@@ -173,7 +179,12 @@ public sealed class Catalog
             new CatalogEntry
             {
                 Id = "erlang", Version = "28.5.0.10",
-                Urls = ["https://github.com/erlang/otp/releases/download/OTP-28.5.0.10/otp_win64_28.5.0.10.zip"],
+                Urls =
+                [
+                    "https://gh-proxy.com/https://github.com/erlang/otp/releases/download/OTP-28.5.0.10/otp_win64_28.5.0.10.zip",
+                    "https://ghfast.top/https://github.com/erlang/otp/releases/download/OTP-28.5.0.10/otp_win64_28.5.0.10.zip",
+                    "https://github.com/erlang/otp/releases/download/OTP-28.5.0.10/otp_win64_28.5.0.10.zip",
+                ],
                 Sha256 = "efbd81d313d6897fcc902e2deef856d61033ff8ab6a5165211249b6a7c36cec2",
                 SizeBytes = 185562430, UnpackedBytes = 490000000L,
                 StripTopFolder = null,
@@ -183,7 +194,12 @@ public sealed class Catalog
             new CatalogEntry
             {
                 Id = "rabbitmq", Version = "4.4.1",
-                Urls = ["https://github.com/rabbitmq/rabbitmq-server/releases/download/v4.4.1/rabbitmq-server-windows-4.4.1.zip"],
+                Urls =
+                [
+                    "https://gh-proxy.com/https://github.com/rabbitmq/rabbitmq-server/releases/download/v4.4.1/rabbitmq-server-windows-4.4.1.zip",
+                    "https://ghfast.top/https://github.com/rabbitmq/rabbitmq-server/releases/download/v4.4.1/rabbitmq-server-windows-4.4.1.zip",
+                    "https://github.com/rabbitmq/rabbitmq-server/releases/download/v4.4.1/rabbitmq-server-windows-4.4.1.zip",
+                ],
                 Sha256 = "510769c9e0c82e8a86eeb3979d4fcebc3668f332e5dc0cca955b301a2e84fab4",
                 SizeBytes = 71410614, UnpackedBytes = 79000000L,
                 StripTopFolder = "rabbitmq_server-4.4.1",
@@ -207,8 +223,9 @@ public sealed class Catalog
                 Id = "nacos", Version = "3.3.1",
                 Urls =
                 [
-                    "https://github.com/alibaba/nacos/releases/download/3.3.1/nacos-server-3.3.1.zip",
                     "https://download.nacos.io/nacos-server/nacos-server-3.3.1.zip",
+                    "https://gh-proxy.com/https://github.com/alibaba/nacos/releases/download/3.3.1/nacos-server-3.3.1.zip",
+                    "https://github.com/alibaba/nacos/releases/download/3.3.1/nacos-server-3.3.1.zip",
                 ],
                 Sha256 = "fbbc342f4bb78169b273e4dde5731970ec97d39f8b85b12580895b7cef1cc1b1",
                 SizeBytes = 234466789, UnpackedBytes = 248935307,

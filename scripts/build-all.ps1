@@ -82,7 +82,7 @@ if (-not $SkipBundledDownloads) {
             foreach ($url in $entry.urls) {
                 $part = "$dest.part"
                 Write-Host "  downloading $($entry.id) <- $url"
-                & curl.exe -sS -L --fail --retry 2 -o $part $url
+                & curl.exe --progress-bar -L --fail --connect-timeout 20 --speed-limit 10240 --speed-time 30 --retry 2 --retry-all-errors --retry-delay 3 -o $part $url
                 if ($LASTEXITCODE -eq 0 -and (Test-Path $part) -and (Get-FileSha256 $part) -eq $expected) {
                     Move-Item -Force $part $dest; $downloaded = $true; break
                 }
@@ -143,7 +143,7 @@ if (-not $SkipInstaller) {
         $zip = Join-Path $toolsDir "nsis-3.11.zip"
         if (-not (Test-Path $zip)) {
             Write-Host "  downloading NSIS portable (3.11) ..."
-            & curl.exe -sS -L --fail --retry 2 -o $zip "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip"
+            & curl.exe --progress-bar -L --fail --connect-timeout 20 --speed-limit 10240 --speed-time 30 --retry 2 --retry-all-errors --retry-delay 3 -o $zip "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip"
             if ($LASTEXITCODE -ne 0) { throw "NSIS portable download failed; pre-install NSIS and pass -MakensisPath, or use -SkipInstaller" }
         }
         $extractDir = Join-Path $toolsDir "nsis-3.11"
