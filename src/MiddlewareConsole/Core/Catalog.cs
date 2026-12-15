@@ -113,11 +113,28 @@ public sealed class Catalog
         return catalog;
     }
 
-    /// <summary>运行时根有 catalog.json 时用它；否则用随程序分发的默认清单，并在 app\ 下落一份可编辑副本。</summary>
+    /// <summary>运行时根有 catalog.json 时用它（并增量补齐内置清单中新出现的组件条目，不覆盖用户已有条目）；否则用随程序分发的默认清单，并在 app\ 下落一份可编辑副本。</summary>
     public static Catalog LoadOrSeed(RootContext root)
     {
         var path = CatalogFile(root);
-        if (File.Exists(path)) return LoadFromFile(path);
+        if (File.Exists(path))
+        {
+            var loaded = LoadFromFile(path);
+            var missing = DefaultCatalog().Components
+                .Where(c => loaded.Find(c.Id) is null).ToList();
+            if (missing.Count > 0)
+            {
+                loaded.Components.AddRange(missing);
+                loaded.Validate();
+                try
+                {
+                    var json = JsonSerializer.Serialize(loaded, JsonOptions);
+                    AtomicFile.WriteText(path, json, new UTF8Encoding(false));
+                }
+                catch { /* 回写失败不阻断：本次进程已可用内存中的合并清单 */ }
+            }
+            return loaded;
+        }
         var catalog = DefaultCatalog();
         try
         {
@@ -182,6 +199,21 @@ public sealed class Catalog
                 SizeBytes = 498060105, UnpackedBytes = 800000000L,
                 StripTopFolder = "elasticsearch-8.19.2",
                 ExpectedExeRel = "elasticsearch/bin/elasticsearch.bat",
+                PostInstallActions = ["writeConfig", "smokeTest"],
+            },
+            new CatalogEntry
+            {
+                // 官方包不自带 JDK：运行时经 JAVA_HOME 或 PATH 解析（≥17），见 Templates/Supervisor 的启动校验。
+                Id = "nacos", Version = "3.3.1",
+                Urls =
+                [
+                    "https://github.com/alibaba/nacos/releases/download/3.3.1/nacos-server-3.3.1.zip",
+                    "https://download.nacos.io/nacos-server/nacos-server-3.3.1.zip",
+                ],
+                Sha256 = "fbbc342f4bb78169b273e4dde5731970ec97d39f8b85b12580895b7cef1cc1b1",
+                SizeBytes = 234466789, UnpackedBytes = 248935307,
+                StripTopFolder = "nacos",
+                ExpectedExeRel = "nacos/bin/startup.cmd",
                 PostInstallActions = ["writeConfig", "smokeTest"],
             },
         ];

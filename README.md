@@ -1,13 +1,14 @@
 # middleware-console / 中间件管理
 
-本地开发环境中间件管理器：把 MySQL / Redis / RabbitMQ / Elasticsearch 的绿色启停、组件安装、内存与端口配置、日志与状态，收敛到一个可双击运行的 Windows 原生程序 `MiddlewareConsole.exe` 里。
+本地开发环境中间件管理器：把 MySQL / Redis / RabbitMQ / Elasticsearch / Nacos 的绿色启停、组件安装、内存与端口配置、日志与状态，收敛到一个可双击运行的 Windows 原生程序 `MiddlewareConsole.exe` 里。
 
 本仓库是**代码与规格的唯一来源**。它不包含任何中间件程序本体、数据、日志或下载包——那些是每台机器各自的本地运行时文件，见 [本地文件说明](docs/local-files.md)。
 
 ## 当前状态
 
 - OpenSpec change 的规划与主体实现已完成（change 名 `add-portable-devcenter` 为历史命名）：单 exe、GUI + CLI、组件安装/接管/修复/移除、托管配置、搬家修复、托盘与单实例。
-- 已在隔离运行时 `runtime\test-runtime` 完成四组件安装、启停、配置保存、复制目录后的路径修复等端到端验证；`dotnet test` 117 项通过。
+- 已在隔离运行时 `runtime\test-runtime` 完成四组件安装、启停、配置保存、复制目录后的路径修复等端到端验证；`dotnet test` 132 项通过。
+- Nacos 已在独立隔离运行时 `runtime\nacos-test-runtime` 完成安装、启停、登录、修复保留数据与 MySQL 自动建库的端到端验证。
 - 旧的 PowerShell 实现保存在 `legacy\` 作参照；当前在用的 `C:\Java\DB` 运行时未被本仓库改动。
 - 尚未完成：代码签名、跨大版本升级、应用自更新（见“已知限制”）。
 
@@ -47,20 +48,20 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
 - 无参数：打开控制面板。
 - 带参数：CLI 模式，输出到当前控制台并返回退出码（成功 0，失败 1）。
 
-首次运行会在 exe 所在目录创建运行时布局，并按“未安装”展示四个组件：
+首次运行会在 exe 所在目录创建运行时布局，并按“未安装”展示五个组件：
 
 ```
 <运行时>\
   MiddlewareConsole.exe
   app\catalog.json  app\state.json  app\ui-settings.json
-  mysql\ redis\ rabbitmq\ erlang\ elasticsearch\
+  mysql\ redis\ rabbitmq\ erlang\ elasticsearch\ nacos\
   data\ logs\ run\ _downloads\ _staging\
 ```
 
 界面按“首页 + 中间件页 + 设置”组织：
 
 - **首页**：只展示总览——每个中间件的名称/版本、连接串、运行状态与内存，以及「启动/停止」「配置」入口和全部启停。不放内存/端口等配置项。
-- **MySQL / Redis / RabbitMQ / Elasticsearch**：每个中间件一个独立页。头部是该组件的启动/停止/重启、安装/修复/移除、日志/数据/程序目录；下面是连接信息（可复制）、该组件的托管配置（内存、策略、端口，支持保存/保存并重启）和日志与诊断。
+- **MySQL / Redis / RabbitMQ / Elasticsearch / Nacos**：每个中间件一个独立页。头部是该组件的启动/停止/重启、安装/修复/移除、日志/数据/程序目录；下面是连接信息（可复制）、该组件的托管配置（内存、策略、端口，支持保存/保存并重启）和日志与诊断。
 - **设置**：根目录、关闭窗口行为（隐藏到托盘/直接退出）、根目录外状态说明（Erlang cookie、快捷方式）和关于信息。
 
 安装/修复时可以选择「在线安装」或「本地 zip 安装」；配置只改当前中间件自己的键，不再有全局“资源配置”页。
@@ -81,7 +82,7 @@ MiddlewareConsole.exe remove <id> [--with-data] [--with-logs]
 MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 ```
 
-目标别名：`mysql`、`redis`、`rabbitmq`（也接受 `rabbit` / `mq`）、`es`（也接受 `elasticsearch`）、`all`。安装/修复/移除同样接受这些别名（`all` 不是可安装 id；`erlang` 不能单独启停，但可单独安装），id 为 `mysql` / `redis` / `rabbitmq` / `es`（RabbitMQ 会自动处理 Erlang 依赖）。
+目标别名：`mysql`、`redis`、`rabbitmq`（也接受 `rabbit` / `mq`）、`es`（也接受 `elasticsearch`）、`nacos`、`all`。安装/修复/移除同样接受这些别名（`all` 不是可安装 id；`erlang` 不能单独启停，但可单独安装），id 为 `mysql` / `redis` / `rabbitmq` / `es` / `nacos`（RabbitMQ 会自动处理 Erlang 依赖）。
 
 ## 安装与接管
 
@@ -99,6 +100,7 @@ MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 | Redis | 生成 `db.conf`（AOF、128MB 上限、只绑本机） |
 | RabbitMQ | 生成 `rabbitmq.conf` / `enabled_plugins` / `rabbitmq-env-conf.bat`；Erlang 依赖一并安装 |
 | Elasticsearch | 生成 `elasticsearch.yml` 与 `heap.options`（默认 512m），并创建 ES_HOME 下的 `logs\` |
+| Nacos | 保真改写官方 `application.properties` 的托管键并生成本实例的 auth identity/token secret，写 sidecar `middlewareconsole.ini`（堆/库名/自动建库）；MySQL 连接默认回填本工程 MySQL 信息 |
 
 ## 托管配置
 
@@ -115,10 +117,20 @@ MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 | RabbitMQ | `listeners.tcp.default` / `management.tcp.port` | 同上 | 5672 / 15672 |
 | Elasticsearch | `-Xms` / `-Xmx`（强制同值） | `elasticsearch\config\jvm.options.d\heap.options` | 512m |
 | Elasticsearch | `http.port` | `elasticsearch\config\elasticsearch.yml` | 9200 |
+| Nacos | `heap.mb`（sidecar，非官方键） | `nacos\conf\middlewareconsole.ini` | 512m |
+| Nacos | `nacos.server.main.port` / `nacos.console.port` | `nacos\conf\application.properties` | 8848 / 8080 |
+| Nacos | 存储类型 `derby`/`mysql`、数据库名、MySQL 用户/密码、自动创建数据库 | 同上 + sidecar | derby / nacos / root / root / true |
+
+Nacos 专项说明：
+
+- 只支持 standalone 单机模式。官方包不自带 JDK，程序从 `JAVA_HOME`（兜底 PATH 的 `java.exe`）解析，必须为 JDK 17+，不满足时安装预检与启动都会明确报错；不会自动下载 JDK，Java 主版本超过 21 未验证、仅告警。
+- 存储默认 Derby（数据在 `nacos\data\`，修复时保留）；切换到 MySQL 后，连接信息默认回填本工程 MySQL（端口读 `mysql\my.ini`），数据库名、用户、密码可在页面改。自动建库开启时，首次启动会建库并在核心表缺失时导入官方 schema，已有表不重复导入；移除 Nacos 不会删除外部数据库。
+- 服务端口 8848、控制台端口 8080（派生 9848/9849/7848 由 Nacos 推导）。首次打开控制台需初始化管理员密码（用户名 `nacos`，密码由你在向导中设定）。页面「预计空闲占用」中 Nacos 堆按 ≈290MB 基线 + 堆大小估算（512m 堆实测稳态工作集约 805MB）。
+- 进程归属：Nacos 使用系统 JDK 的 `java.exe`（不在根目录内），程序以 pid 文件与命令行包含 `nacos-server.jar` 路径认领实例，不会误停 Elasticsearch 的 Java 进程。
 
 所有托管键统一要求重启对应组件后生效；界面会提示“需重启”，并提供“保存并重启受影响组件”。保存前校验范围与组件约束（ES 堆同值、MySQL 缓冲池为 1MB 整数倍等），并检查目标端口是否被占用。
 
-每个中间件页底部的“预计空闲占用”按实测稳态基线估算：MySQL ≈ 缓冲池 + 86MB 固定开销、Redis ≈ 13MB（`maxmemory` 是上限，空闲时不会占满）、RabbitMQ ≈ 水位 × 0.28 + 33MB、ES ≈ JVM 堆 + 约 365MB（含启动器 JVM、元空间、代码缓存、堆外内存等）；只统计已安装组件，超过本机内存 50% 时警告。全局底栏同时显示运行中数量、合计工作集与总估算；合计工作集是各组件自身所有进程（含 ES 启动器、MySQL 父子进程）当前实际占用，刚启动时会从几十 MB 随 JVM/InnoDB/Erlang 预热上升到稳态。
+每个中间件页底部的“预计空闲占用”按实测稳态基线估算：MySQL ≈ 缓冲池 + 86MB 固定开销、Redis ≈ 13MB（`maxmemory` 是上限，空闲时不会占满）、RabbitMQ ≈ 水位 × 0.28 + 33MB、ES ≈ JVM 堆 + 约 365MB（含启动器 JVM、元空间、代码缓存、堆外内存等）、Nacos ≈ JVM 堆 + 约 290MB；只统计已安装组件，超过本机内存 50% 时警告。全局底栏同时显示运行中数量、合计工作集与总估算；合计工作集是各组件自身所有进程（含 ES 启动器、MySQL 父子进程）当前实际占用，刚启动时会从几十 MB 随 JVM/InnoDB/Erlang 预热上升到稳态。
 
 ## 根目录与搬家
 
@@ -131,7 +143,7 @@ MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 
 ## 测试
 
-- `dotnet test`：117 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、RabbitMQ 独立节点名、状态文件损坏识别、catalog 校验。
+- `dotnet test`：132 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、RabbitMQ 独立节点名、状态文件损坏识别、catalog 校验，以及 Nacos 的清单合并、Java 版本解析、jar 清单版本探测、Text 托管键与 URL 同步、模板密钥、归属判定。
 - 隔离运行时 `runtime\test-runtime`：四个组件均已安装并完成启停/配置/搬家验证，可直接试用；该目录已 gitignore，可随时删除。
 - 端到端已覆盖：本地 zip 安装（Redis/MySQL/Erlang+RabbitMQ/ES）、冒烟验证、修复保留配置、GUI 首页/中间件页启停、单实例与托盘唤起、每组件配置保存、搬家修复、分发包在空目录自举。
 
@@ -139,6 +151,7 @@ MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 
 - exe 未签名，首次从网络获取时可能触发 SmartScreen/AV；属于个人绿色工具，按提示放行即可。
 - 不支持跨大版本升级（ES/MySQL 数据格式可能不兼容）；同大版本修复/重装保留数据。
+- Nacos 依赖外部 JDK 17+（`JAVA_HOME` 或 PATH），官方包不自带且本程序不自动下载；无合格 Java 时 Nacos 不能安装/启动，其他组件不受影响。MySQL 存储模式下自动建库需所配 MySQL 可达且 mysql 客户端可用（本工程 MySQL 自带），关闭自动建库则需手工建库导表。
 - 不提供应用自更新、崩溃上报、遥测；不写注册表、不装服务、不设自启。
 - 托盘菜单本身未做自动化点击测试；其动作与主界面按钮走同一套引擎方法。
 

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("MiddlewareConsole.Tests")]
@@ -134,14 +135,19 @@ public static class Proc
         return psi;
     }
 
-    /// <summary>运行并等待，返回 (退出码, stdout+stderr)。超时返回 null 退出码。</summary>
+    /// <summary>运行并等待，返回 (退出码, stdout+stderr)。超时返回 null 退出码。stdinText 非空时写入子进程标准输入后关闭（供 mysql 客户端读入 SQL）。</summary>
     public static async Task<(int? ExitCode, string Output)> RunAsync(
-        ProcessStartInfo psi, int timeoutMs = 30000, CancellationToken ct = default)
+        ProcessStartInfo psi, int timeoutMs = 30000, CancellationToken ct = default, string? stdinText = null)
     {
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
         psi.StandardOutputEncoding = System.Text.Encoding.UTF8;
         psi.StandardErrorEncoding = System.Text.Encoding.UTF8;
+        if (stdinText is not null)
+        {
+            psi.RedirectStandardInput = true;
+            psi.StandardInputEncoding = System.Text.Encoding.UTF8;
+        }
         using var proc = new Process { StartInfo = psi };
         var outTask = null as Task<string>;
         var errTask = null as Task<string>;
@@ -154,6 +160,16 @@ public static class Proc
             proc.Start();
             outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            if (stdinText is not null)
+            {
+                try
+                {
+                    await proc.StandardInput.WriteAsync(stdinText.AsMemory(), timeoutCts.Token);
+                    proc.StandardInput.Close();
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* 写入失败由子进程退出码暴露 */ }
+            }
         }
         catch (Exception ex)
         {
@@ -215,7 +231,7 @@ public static class Proc
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool CreateProcessW(string? lpApplicationName, string lpCommandLine,
         IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles,
-        uint dwCreationFlags, IntPtr lpEnvironment, string? lpCurrentDirectory,
+        uint dwCreationFlags, byte[]? lpEnvironment, string? lpCurrentDirectory,
         ref StartupInfo lpStartupInfo, out ProcessInformation lpProcessInformation);
 
     [DllImport("kernel32.dll")]
@@ -247,6 +263,74 @@ public static class Proc
         {
             using var p = Process.GetProcessById(pid);
             return p.MainModule?.FileName;
+        }
+        catch { return null; }
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr h, int cls, IntPtr info, uint len, out uint retLen);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, int len, out IntPtr read);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessBasicInformation
+    {
+        public IntPtr Reserved1;
+        public IntPtr PebBaseAddress;
+        public IntPtr Reserved2a;
+        public IntPtr Reserved2b;
+        public IntPtr UniqueProcessId;
+        public IntPtr Reserved3;
+    }
+
+    private static byte[]? ReadMem(IntPtr h, IntPtr addr, int len)
+    {
+        var buf = new byte[len];
+        return ReadProcessMemory(h, addr, buf, len, out var read) && read.ToInt64() == len ? buf : null;
+    }
+
+    /// <summary>读取目标进程命令行（PEB 的 ProcessParameters.CommandLine，x64 偏移）。无权限/非 x64/失败返回 null，调用方走 pid 文件兜底。</summary>
+    public static string? CommandLineOf(int pid)
+    {
+        if (IntPtr.Size != 8) return null;
+        IntPtr h = OpenProcess(0x0410, false, pid); // QUERY_INFORMATION | VM_READ
+        if (h == IntPtr.Zero) return null;
+        try
+        {
+            var size = (uint)Marshal.SizeOf<ProcessBasicInformation>();
+            var raw = Marshal.AllocHGlobal((int)size);
+            try
+            {
+                if (NtQueryInformationProcess(h, 0, raw, size, out _) != 0) return null;
+                var pbi = Marshal.PtrToStructure<ProcessBasicInformation>(raw);
+                return CommandLineFromPeb(h, pbi.PebBaseAddress);
+            }
+            finally { Marshal.FreeHGlobal(raw); }
+        }
+        catch { return null; }
+        finally { CloseHandle(h); }
+    }
+
+    private static string? CommandLineFromPeb(IntPtr h, IntPtr peb)
+    {
+        try
+        {
+            var ppBytes = ReadMem(h, IntPtr.Add(peb, 0x20), IntPtr.Size);
+            if (ppBytes is null) return null;
+            var pp = new IntPtr(BitConverter.ToInt64(ppBytes, 0));
+            if (pp == IntPtr.Zero) return null;
+            // RTL_USER_PROCESS_PARAMETERS.CommandLine(UNICODE_STRING) at +0x70；Buffer 在 +0x78。
+            var cl = ReadMem(h, IntPtr.Add(pp, 0x70), 16);
+            if (cl is null) return null;
+            var len = BitConverter.ToUInt16(cl, 0);
+            var bufPtr = new IntPtr(BitConverter.ToInt64(cl, 8));
+            if (len == 0 || bufPtr == IntPtr.Zero) return null;
+            var data = ReadMem(h, bufPtr, len);
+            return data is null ? null : System.Text.Encoding.Unicode.GetString(data);
         }
         catch { return null; }
     }
@@ -304,18 +388,124 @@ public static class Proc
     }
 
     public static int StartDetached(string fileName, IReadOnlyList<string> args, string? workingDirectory = null)
+        => StartDetached(fileName, args, workingDirectory, null);
+
+    /// <summary>同上，但可覆盖子进程环境变量（如 Nacos 的 JAVA_HOME）：以当前进程环境为基底、按不区分大小写替换后排序拼成 Unicode 环境块。</summary>
+    public static int StartDetached(string fileName, IReadOnlyList<string> args, string? workingDirectory,
+        IReadOnlyDictionary<string, string>? environmentOverrides)
     {
         var cmdLine = new System.Text.StringBuilder();
         cmdLine.Append(QuoteArg(fileName, forceQuote: true));
         foreach (var a in args) cmdLine.Append(' ').Append(QuoteArg(a, forceQuote: true));
         var si = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
+        var envBlock = environmentOverrides is null ? null : BuildEnvironmentBlock(environmentOverrides);
         if (!CreateProcessW(null, cmdLine.ToString(), IntPtr.Zero, IntPtr.Zero, false,
-                CreateNoWindow | CreateUnicodeEnvironment, IntPtr.Zero, workingDirectory, ref si, out var pi))
+                CreateNoWindow | CreateUnicodeEnvironment, envBlock, workingDirectory, ref si, out var pi))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), $"无法启动进程：{fileName}");
         var pid = pi.dwProcessId;
         try { CloseHandle(pi.hProcess); } catch { }
         try { CloseHandle(pi.hThread); } catch { }
         return pid;
+    }
+
+    /// <summary>拼 CreateProcess 所需的环境块（name=value\0…\0\0，按键排序；覆盖按不区分大小写替换）。纯函数可单测。</summary>
+    internal static byte[] BuildEnvironmentBlock(IReadOnlyDictionary<string, string> overrides)
+    {
+        var entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables())
+            entries[e.Key.ToString()!] = e.Value?.ToString() ?? "";
+        foreach (var (k, v) in overrides) entries[k] = v;
+        var sb = new System.Text.StringBuilder();
+        foreach (var k in entries.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+            sb.Append(k).Append('=').Append(entries[k]).Append('\0');
+        sb.Append('\0');
+        return System.Text.Encoding.Unicode.GetBytes(sb.ToString());
+    }
+
+    /// <summary>在 PATH 中定位可执行文件路径（找不到返回 null）。</summary>
+    public static string? FindOnPath(string fileName)
+    {
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in path.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var candidate = Path.Combine(dir, fileName);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+}
+
+/// <summary>解析到的 Java 运行时信息（外部 JDK，供 Nacos 等依赖系统 Java 的组件使用）。</summary>
+public sealed record JavaRuntimeInfo(string JavaExe, string JavaHome, int MajorVersion, string VersionText);
+
+/// <summary>Java 运行时解析：JAVA_HOME 优先（已设但无效直接报错，不回退 PATH），否则 PATH 上的 java.exe；主版本 ≥17 才合格。</summary>
+public static class JavaRuntime
+{
+    public const int MinimumMajor = 17;
+
+    public static (JavaRuntimeInfo? Info, string? Error) Resolve() =>
+        ResolveInternal(Environment.GetEnvironmentVariable, ProbeVersion);
+
+    internal static (JavaRuntimeInfo? Info, string? Error) ResolveInternal(
+        Func<string, string?> getEnv, Func<string, (int? Major, string Text)> probe)
+    {
+        var javaHome = getEnv("JAVA_HOME");
+        if (!string.IsNullOrWhiteSpace(javaHome))
+        {
+            var exe = Path.Combine(javaHome, "bin", "java.exe");
+            if (!File.Exists(exe))
+                return (null, $"环境变量 JAVA_HOME=「{javaHome}」下找不到 bin\\java.exe，请将 JAVA_HOME 指向 JDK {MinimumMajor}+ 的安装目录");
+            return Check(exe, javaHome.TrimEnd('\\', '/'), probe);
+        }
+
+        var path = getEnv("PATH") ?? "";
+        foreach (var dir in path.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var exe = Path.Combine(dir, "java.exe");
+            if (!File.Exists(exe)) continue;
+            var (info, error) = Check(exe, Path.GetDirectoryName(Path.GetDirectoryName(exe)) ?? "", probe);
+            if (info is not null) return (info, null);
+            if (error is not null && error.Contains("版本")) return (null, error); // PATH 上的低版本不继续找，直接指出
+        }
+        return (null, "未找到 Java：请设置环境变量 JAVA_HOME 指向 JDK 17+ 的安装目录（或把 JDK 的 bin 加入 PATH）");
+    }
+
+    private static (JavaRuntimeInfo? Info, string? Error) Check(string exe, string javaHome,
+        Func<string, (int? Major, string Text)> probe)
+    {
+        var (major, text) = probe(exe);
+        if (major is null)
+            return (null, $"无法识别 Java 版本（{exe}）：{text}，请将 JAVA_HOME 指向 JDK {MinimumMajor}+");
+        if (major.Value < MinimumMajor)
+            return (null, $"Java 主版本过低：检测到 {major.Value}（{exe}），Nacos 需要 JDK {MinimumMajor}+，请将 JAVA_HOME 指向更高版本的 JDK");
+        return (new JavaRuntimeInfo(exe, javaHome, major.Value, text), null);
+    }
+
+    internal static (int? Major, string Text) ProbeVersion(string exe)
+    {
+        try
+        {
+            var psi = Proc.Hidden(exe, ["-version"]);
+            var result = Proc.RunAsync(psi, 10000).GetAwaiter().GetResult();
+            return (ParseMajorVersion(result.Output), result.Output.Trim());
+        }
+        catch (Exception ex) { return (null, ex.Message); }
+    }
+
+    /// <summary>从 `java -version` 输出解析主版本（兼容 1.8 写法与无引号形式）。解析不出返回 null。</summary>
+    internal static int? ParseMajorVersion(string text)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(text, @"version\s+""?([0-9]+(?:\.[0-9]+)*)");
+        if (!m.Success)
+            m = System.Text.RegularExpressions.Regex.Match(text, @"\b(?:openjdk|java)\s+([0-9]+(?:\.[0-9]+)*)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!m.Success)
+            m = System.Text.RegularExpressions.Regex.Match(text, @"""([0-9]+(?:\.[0-9]+)*)""");
+        if (!m.Success)
+            m = System.Text.RegularExpressions.Regex.Match(text, @"(?:Temurin|jdk)[-_]?([0-9]+(?:\.[0-9]+)*)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+        var parts = m.Groups[1].Value.Split('.');
+        if (parts.Length > 1 && parts[0] == "1" && int.TryParse(parts[1], out var legacy)) return legacy;
+        return int.TryParse(parts[0], out var major) ? major : null;
     }
 }
 
@@ -362,6 +552,26 @@ public static class VersionProbe
                         if (m.Success) return m.Groups[1].Value;
                     }
                     return null;
+                case VersionProbeKind.JarManifest:
+                {
+                    // Nacos：读 target\nacos-server.jar 的 MANIFEST Implementation-Version（文件名不带版本）。
+                    var jarPath = Path.Combine(descriptor.DirPath(root), "target", "nacos-server.jar");
+                    if (!File.Exists(jarPath)) return null;
+                    using var z = ZipFile.OpenRead(jarPath);
+                    var entry = z.Entries.FirstOrDefault(e => string.Equals(e.FullName, "META-INF/MANIFEST.MF", StringComparison.OrdinalIgnoreCase));
+                    if (entry is null) return null;
+                    using var reader = new StreamReader(entry.Open());
+                    string? specVersion = null;
+                    string? line;
+                    while ((line = reader.ReadLine()) is not null)
+                    {
+                        if (line.StartsWith("Implementation-Version:", StringComparison.OrdinalIgnoreCase))
+                            return line["Implementation-Version:".Length..].Trim();
+                        if (line.StartsWith("Specification-Version:", StringComparison.OrdinalIgnoreCase))
+                            specVersion = line["Specification-Version:".Length..].Trim();
+                    }
+                    return specVersion;
+                }
                 case VersionProbeKind.OtpVersionFile:
                     var releasesDir = Path.Combine(descriptor.DirPath(root), "releases");
                     if (!Directory.Exists(releasesDir)) return null;

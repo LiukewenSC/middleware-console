@@ -180,6 +180,8 @@ public sealed partial class MainForm
                     num.Value = (decimal)Math.Clamp(Descriptors.Presets.TryGetValue(key.Id, out var p) ? p.Default : key.Min, key.Min, key.Max);
                 else if (ui.Inputs[key.Id] is ComboBox combo && key.Options is { Length: > 0 })
                     combo.SelectedItem = key.Options[0]; // 缺键时给可选值，保存能把键写回去（基线保持缺失计为变更）
+                else if (ui.Inputs[key.Id] is TextBox tb)
+                    tb.Text = ""; // 缺键留空，基线保持缺失，输入后保存即写回
                 continue;
             }
             var (number, option) = key.Decode(raw);
@@ -187,6 +189,8 @@ public sealed partial class MainForm
                 numCtrl.Value = (decimal)Math.Clamp(number.Value, key.Min, key.Max);
             else if (ui.Inputs[key.Id] is ComboBox combo)
                 combo.SelectedItem = option ?? (key.Options is { Length: > 0 } ? key.Options[0] : null);
+            else if (ui.Inputs[key.Id] is TextBox tbCtrl)
+                tbCtrl.Text = option ?? raw;
             ui.Baseline[key.Id] = raw;
         }
         ui.Estimate.Text = $"预计空闲占用 ~{EstimateComponentMB(ui):N0} MB（本机 {AppEngine.MachineMemoryMB():N0} MB）";

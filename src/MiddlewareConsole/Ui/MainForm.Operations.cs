@@ -351,6 +351,12 @@ public sealed partial class MainForm
                 if (!string.Equals(option, baseline, StringComparison.OrdinalIgnoreCase))
                     changes.Add((key.Id, 0, option));
             }
+            else if (control is TextBox tb)
+            {
+                var baseline = baselineRaw is null ? null : key.Decode(baselineRaw).Option;
+                if (baseline is null || !string.Equals(tb.Text, baseline, StringComparison.Ordinal))
+                    changes.Add((key.Id, 0, tb.Text));
+            }
             else if (control is NumericUpDown num)
             {
                 var value = (double)num.Value;
@@ -381,8 +387,11 @@ public sealed partial class MainForm
             LoadDiagnostics(id);
             RefreshUi();
             SetStatus($"{d.Name} 已移除", Theme.Green);
+            var keptText = options.Value.DeleteData ? "" : $"\r\n数据已保留：{d.DataPath(_engine.Root)}";
+            if (d.Id == "nacos" && string.Equals(_engine.Config.GetOption("nacos.storage"), "mysql", StringComparison.OrdinalIgnoreCase))
+                keptText += "\r\n外部 MySQL 数据库未删除。";
             Dialogs.Info(DialogOwner, "移除完成",
-                $"{d.Name} 程序已移除。" + (options.Value.DeleteData ? "" : $"\r\n数据已保留：{d.DataPath(_engine.Root)}"));
+                $"{d.Name} 程序已移除。" + keptText);
         }
         catch (OperationCanceledException)
         {
@@ -412,7 +421,15 @@ public sealed partial class MainForm
             BackColor = Theme.Background,
             Font = Theme.Body,
         };
-        var tip = Label("默认只移除程序目录，数据和日志保留。\r\n如需同时删除数据，请输入组件名后确认（防误点）。", Theme.Body, Theme.Muted);
+        var tipText = "默认只移除程序目录，数据和日志保留。\r\n如需同时删除数据，请输入组件名后确认（防误点）。";
+        if (d.Id == "nacos")
+        {
+            var storage = _engine.Config.GetOption("nacos.storage") ?? "derby";
+            tipText = string.Equals(storage, "mysql", StringComparison.OrdinalIgnoreCase)
+                ? "默认只移除程序。外部 MySQL 数据库不会被删除。\r\n勾选删数据仅删除本机残留数据目录。"
+                : "默认只移除程序，Derby 数据保留。\r\n如需同时删除数据，请输入组件名后确认（防误点）。";
+        }
+        var tip = Label(tipText, Theme.Body, Theme.Muted);
         tip.Location = new Point(14, 12);
         var inputLabel = Label($"输入组件名 {d.Id} 并勾选删数据（留空则保留数据）：", Theme.Body);
         inputLabel.Location = new Point(14, 64);

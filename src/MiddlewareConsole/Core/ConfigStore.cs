@@ -215,6 +215,11 @@ public sealed class ConfigStore
         var (decodedNumber, decodedOption) = def.Decode(raw);
         try
         {
+            if (def.Kind == "Text")
+            {
+                def.Validate(0, decodedOption);
+                return true;
+            }
             if (def.Kind == "Enum")
             {
                 if (decodedOption is null)
@@ -393,6 +398,21 @@ public sealed class ConfigStore
         doc.SetValue(def.ConfigKey, encodedValue, allOccurrences: true, def.Section);
         doc.Save(Abs(def.FileRel));
         Reload();
+    }
+
+    /// <summary>Nacos 专用同步：页面改数据库名后，把 application.properties 中 JDBC URL 的库名段同步为新名（其余部分不动）。</summary>
+    public bool SyncNacosDatabaseUrl(string dbName)
+    {
+        const string fileRel = "nacos/conf/application.properties";
+        const string urlKey = "nacos.plugin.datasource.db.url.0";
+        var doc = GetDocument(fileRel, ConfigFormat.Ini, reload: true);
+        if (doc is null || !doc.TryGetValue(urlKey, out var current)) return false;
+        var replaced = Templates.ReplaceDatabaseInJdbcUrl(current, dbName);
+        if (replaced is null || string.Equals(replaced, current, StringComparison.Ordinal)) return false;
+        doc.SetValue(urlKey, replaced, allOccurrences: true);
+        doc.Save(Abs(fileRel));
+        Reload();
+        return true;
     }
 
     /// <summary>读取路径字段当前原始值。</summary>

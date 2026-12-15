@@ -14,7 +14,7 @@ public static class CliRunner
         用法:
           MiddlewareConsole.exe                       打开控制面板
           MiddlewareConsole.exe status                查看状态、版本、账号和连接地址
-          MiddlewareConsole.exe start <target>        启动组件（mysql|redis|rabbitmq|es|all，别名 rabbit/mq/elasticsearch）
+          MiddlewareConsole.exe start <target>        启动组件（mysql|redis|rabbitmq|es|nacos|all，别名 rabbit/mq/elasticsearch）
           MiddlewareConsole.exe stop <target>         停止组件
           MiddlewareConsole.exe restart <target>      重启组件
           MiddlewareConsole.exe install <id>          安装组件（可选 --file <本地zip路径>）

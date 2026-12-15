@@ -1,9 +1,9 @@
 namespace MiddlewareConsole.Core;
 
-public enum VersionProbeKind { ExeVersion, JarFileName, PluginDirectory, OtpVersionFile }
-public enum StartKind { DirectExe, RabbitLaunchCmd, ElasticSearchLaunchCmd }
+public enum VersionProbeKind { ExeVersion, JarFileName, PluginDirectory, OtpVersionFile, JarManifest }
+public enum StartKind { DirectExe, RabbitLaunchCmd, ElasticSearchLaunchCmd, NacosLaunchCmd }
 public enum StopKind { MysqlAdmin, RedisCli, RabbitCtl, TaskKillTree }
-public enum HealthKind { MysqlPing, RedisPing, RabbitApi, ElasticHealth, None }
+public enum HealthKind { MysqlPing, RedisPing, RabbitApi, ElasticHealth, NacosHealth, None }
 
 /// <summary>界面托管的一个配置键。</summary>
 public sealed class ManagedKeyDef
@@ -35,6 +35,10 @@ public sealed class ManagedKeyDef
     /// <summary>空闲估算系数：额外占用 ≈ 基线 + 值 * Factor（MB）。</summary>
     public double EstimateFactor { get; init; }
     public double EstimateBaseline { get; init; }
+    /// <summary>Text 类型的可选正则（全匹配）、是否允许空值、以及页面是否按密码框掩码（仅显示层）。</summary>
+    public string? Pattern { get; init; }
+    public bool AllowEmpty { get; init; }
+    public bool IsPassword { get; init; }
 
     /// <summary>Enum 规范值：与 Options 大小写不一致时回写规范写法。</summary>
     private string CanonicalOption(string? optionValue)
@@ -50,6 +54,7 @@ public sealed class ManagedKeyDef
     {
         return Kind switch
         {
+            "Text" => optionValue ?? "",
             "Enum" => CanonicalOption(optionValue),
             "Port" => ((long)Math.Round(numericValue)).ToString(),
             "HostPort" => $"127.0.0.1:{((long)Math.Round(numericValue))}",
@@ -62,6 +67,8 @@ public sealed class ManagedKeyDef
     /// <summary>把配置文件原始值解码为界面数值/选项。失败返回 null。</summary>
     public (double? Number, string? Option) Decode(string raw)
     {
+        // Text 原样返回（密码等值不做引号剥离）；其余类型沿用原有修剪。
+        if (Kind == "Text") return (null, raw);
         var value = raw.Trim().Trim('"');
         switch (Kind)
         {
@@ -88,6 +95,20 @@ public sealed class ManagedKeyDef
     /// <summary>校验界面数值并给出范围说明；非法抛出带说明的异常。</summary>
     public void Validate(double numericValue, string? optionValue)
     {
+        if (Kind == "Text")
+        {
+            var v = optionValue ?? "";
+            if (v.Length == 0 && !AllowEmpty)
+                throw new ArgumentException($"{Label} 不能为空");
+            if (v.Any(char.IsControl))
+                throw new ArgumentException($"{Label} 不能包含换行或控制字符");
+            if (v != v.Trim())
+                throw new ArgumentException($"{Label} 不能以空白开头或结尾");
+            if (Pattern is not null && v.Length > 0 &&
+                !System.Text.RegularExpressions.Regex.IsMatch(v, Pattern))
+                throw new ArgumentException($"{Label} 的格式不合法：{v}");
+            return;
+        }
         if (Kind == "Enum")
         {
             if (string.IsNullOrWhiteSpace(optionValue) || Options is null ||
@@ -168,6 +189,10 @@ public sealed class ComponentDescriptor
     public List<PathKeyDef> PathKeys { get; init; } = [];
     /// <summary>该组件全部用户配置文件（相对根目录），修复时原样保留。单一真源，须覆盖 ManagedKeys/PathKeys 的文件与模板-only 文件。</summary>
     public string[] ConfigFiles { get; init; } = [];
+    /// <summary>修复时需整树保留的目录（根相对路径，如 nacos/data）；默认空表示不保留程序目录内数据。</summary>
+    public string[] PreserveDirsOnRepair { get; init; } = [];
+    /// <summary>外部解释器进程（如系统 JDK 的 java）的命令行必须包含的相对片段（如 target/nacos-server.jar），用于归属判定；空表示只按 exe 路径判定。</summary>
+    public string? CommandLineMarker { get; init; }
 
     public string ExePath(RootContext root) => Path.Combine(root.RootPath, ExeRel.Replace('/', Path.DirectorySeparatorChar));
     public string DirPath(RootContext root) => Path.Combine(root.RootPath, DirName);
@@ -360,6 +385,83 @@ public static class Descriptors
                 new() { FileRel = "elasticsearch/config/elasticsearch.yml", Format = ConfigFormat.Yaml, ConfigKey = "path.logs", Expected = r => r.ToSlash(Path.Combine(r.RootPath, "logs", "elasticsearch")) },
             ],
         },
+        new ComponentDescriptor
+        {
+            Id = "nacos",
+            Name = "Nacos",
+            Description = "注册发现与配置中心（单机模式，Java 由环境变量提供）",
+            DirName = "nacos",
+            ExeRel = "nacos/bin/startup.cmd",
+            ProcessNames = ["java"],
+            CommandLineMarker = "target/nacos-server.jar",
+            VersionKind = VersionProbeKind.JarManifest,
+            StartKind = StartKind.NacosLaunchCmd,
+            StopKind = StopKind.TaskKillTree,
+            HealthKind = HealthKind.NacosHealth,
+            StartupTimeoutSec = 120,
+            DataRel = "nacos/data",
+            MainLogRel = "logs/nacos/console.out.log",
+            LogDirRel = "nacos/logs",
+            PreserveDirsOnRepair = ["nacos/data"],
+            ConfigFiles = ["nacos/conf/application.properties", "nacos/conf/middlewareconsole.ini"],
+            PrimaryPortKeyId = "nacos.port",
+            SecondaryPortKeyId = "nacos.console-port",
+            AccountUser = "nacos",
+            AccountPassword = "",
+            ManagedKeys =
+            [
+                new ManagedKeyDef
+                {
+                    Id = "nacos.heap", ComponentId = "nacos", Label = "JVM 堆",
+                    FileRel = "nacos/conf/middlewareconsole.ini", Format = ConfigFormat.Ini, ConfigKey = "heap.mb",
+                    Kind = "HeapMB", Min = 256, Max = 4096, UnitLabel = "MB",
+                    IsMemory = true, EstimateBaseline = 290, EstimateFactor = 1.0,
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.port", ComponentId = "nacos", Label = "服务端口",
+                    FileRel = "nacos/conf/application.properties", Format = ConfigFormat.Ini, ConfigKey = "nacos.server.main.port",
+                    Kind = "Port", Min = 1024, Max = 65535,
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.console-port", ComponentId = "nacos", Label = "控制台端口",
+                    FileRel = "nacos/conf/application.properties", Format = ConfigFormat.Ini, ConfigKey = "nacos.console.port",
+                    Kind = "Port", Min = 1024, Max = 65535,
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.storage", ComponentId = "nacos", Label = "存储类型",
+                    FileRel = "nacos/conf/application.properties", Format = ConfigFormat.Ini, ConfigKey = "nacos.plugin.datasource-dialect.type",
+                    Kind = "Enum", Options = ["derby", "mysql"],
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.db.name", ComponentId = "nacos", Label = "数据库名",
+                    FileRel = "nacos/conf/middlewareconsole.ini", Format = ConfigFormat.Ini, ConfigKey = "db.name",
+                    Kind = "Text", Pattern = "^[A-Za-z0-9_]+$",
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.db.user", ComponentId = "nacos", Label = "MySQL 用户",
+                    FileRel = "nacos/conf/application.properties", Format = ConfigFormat.Ini, ConfigKey = "nacos.plugin.datasource.db.user",
+                    Kind = "Text", Pattern = "^\\S+$",
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.db.password", ComponentId = "nacos", Label = "MySQL 密码",
+                    FileRel = "nacos/conf/application.properties", Format = ConfigFormat.Ini, ConfigKey = "nacos.plugin.datasource.db.password",
+                    Kind = "Text", AllowEmpty = true, IsPassword = true,
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.db.auto-create", ComponentId = "nacos", Label = "自动创建数据库",
+                    FileRel = "nacos/conf/middlewareconsole.ini", Format = ConfigFormat.Ini, ConfigKey = "db.auto-create",
+                    Kind = "Enum", Options = ["true", "false"],
+                },
+            ],
+            PathKeys = [],
+        },
     ];
 
     /// <summary>RabbitMQ 的运行时依赖（不在服务列表中展示）。</summary>
@@ -397,11 +499,12 @@ public static class Descriptors
             ["redis.maxmemory"] = (128, 256, 512),
             ["rabbitmq.watermark"] = (256, 512, 1024),
             ["es.heap"] = (256, 512, 1024),
+            ["nacos.heap"] = (256, 512, 1024),
             ["mysql.performance_schema"] = (0, 0, 0), // 由枚举单独处理
         };
 
-    public static readonly string[] StartOrder = ["mysql", "redis", "rabbitmq", "es"];
-    public static readonly string[] StopOrder = ["es", "rabbitmq", "mysql", "redis"];
+    public static readonly string[] StartOrder = ["mysql", "redis", "rabbitmq", "es", "nacos"];
+    public static readonly string[] StopOrder = ["nacos", "es", "rabbitmq", "mysql", "redis"];
 
     /// <summary>目标别名（与旧 db.bat 一致）。</summary>
     public static string? ResolveTarget(string? value)
@@ -413,6 +516,7 @@ public static class Descriptors
             "redis" => "redis",
             "rabbitmq" or "rabbit" or "mq" => "rabbitmq",
             "es" or "elasticsearch" => "es",
+            "nacos" => "nacos",
             "erlang" => "erlang",
             "all" => "all",
             _ => null,

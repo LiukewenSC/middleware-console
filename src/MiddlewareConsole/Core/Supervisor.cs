@@ -152,7 +152,7 @@ public sealed class Supervisor
     /// <summary>纯函数：判断监听进程是否属于本根目录安装的该组件（可单测）。</summary>
     public static bool IsOurProcess(ComponentDescriptor descriptor, RootContext root,
         string? exePath, string? processName, bool pidFileMatches)
-        => IsOurProcess(descriptor, root, null, exePath, processName, pidFileMatches);
+        => IsOurProcess(descriptor, root, null, exePath, processName, pidFileMatches, null);
 
     /// <summary>
     /// 同上，并可认领“遗留根”（搬家前旧根路径）下的自有进程：整目录复制/改名后用新位置 exe 操作时，
@@ -160,15 +160,25 @@ public sealed class Supervisor
     /// </summary>
     public static bool IsOurProcess(ComponentDescriptor descriptor, RootContext root, string? legacyRootPath,
         string? exePath, string? processName, bool pidFileMatches)
+        => IsOurProcess(descriptor, root, legacyRootPath, exePath, processName, pidFileMatches, null);
+
+    /// <summary>
+    /// 带命令行标记的组件（外部 JDK 的 java，如 Nacos）：exe 路径在组件目录外时，再以
+    /// 「命令行包含 &lt;根&gt;\&lt;DirName&gt;\&lt;Marker&gt;」判定；命令行可读但不命中则判不属于（防止误认 ES 的 java），
+    /// 命令行不可读时以 pid 文件精确命中（调用方已校验启动时间戳）兜底。无标记组件保持原有按路径判定。
+    /// </summary>
+    public static bool IsOurProcess(ComponentDescriptor descriptor, RootContext root, string? legacyRootPath,
+        string? exePath, string? processName, bool pidFileMatches, string? commandLine)
     {
+        var bases = new List<string> { root.RootPath };
+        if (!string.IsNullOrWhiteSpace(legacyRootPath) &&
+            !RootContext.SamePath(legacyRootPath, root.RootPath))
+            bases.Add(legacyRootPath);
+
         if (!string.IsNullOrWhiteSpace(exePath))
         {
             var dirs = new[] { descriptor.DirName }.Concat(descriptor.ExtraOwnerDirs);
             var normalizedExe = RootContext.Normalize(exePath);
-            var bases = new List<string> { root.RootPath };
-            if (!string.IsNullOrWhiteSpace(legacyRootPath) &&
-                !RootContext.SamePath(legacyRootPath, root.RootPath))
-                bases.Add(legacyRootPath);
             foreach (var basePath in bases)
             {
                 foreach (var dir in dirs)
@@ -177,7 +187,22 @@ public sealed class Supervisor
                     if (normalizedExe.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
                 }
             }
-            return false;
+            if (descriptor.CommandLineMarker is null) return false;
+            if (!string.IsNullOrWhiteSpace(commandLine))
+            {
+                // 去引号而非以空格替换：实测命令行是 "…\nacos"\target\nacos-server.jar（引号夹在目录与子路径间）。
+                var normCmd = commandLine.Replace("\"", "").Replace('/', '\\');
+                var marker = descriptor.CommandLineMarker.Replace('/', '\\');
+                foreach (var basePath in bases)
+                {
+                    var needle = RootContext.Normalize(Path.Combine(basePath, descriptor.DirName)) + "\\" + marker;
+                    if (normCmd.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                return false;
+            }
+            // 命令行不可读：带标记组件仅信 pid 文件精确命中（时间戳由调用方校验）。
+            return pidFileMatches && processName is not null &&
+                   descriptor.ProcessNames.Contains(processName, StringComparer.OrdinalIgnoreCase);
         }
         // 拿不到模块路径时，仅当 PID 文件与进程名都对得上才认定为我们的。
         return pidFileMatches && processName is not null &&
@@ -185,8 +210,8 @@ public sealed class Supervisor
     }
 
     /// <summary>实例侧归属判定：当前根 + 遗留根（搬家时由 AppEngine 设置）。</summary>
-    private bool IsOurs(ComponentDescriptor d, string? exePath, string? name, bool pidFileMatches) =>
-        IsOurProcess(d, _root, _legacyRootPath, exePath, name, pidFileMatches);
+    private bool IsOurs(ComponentDescriptor d, string? exePath, string? name, bool pidFileMatches, string? commandLine = null) =>
+        IsOurProcess(d, _root, _legacyRootPath, exePath, name, pidFileMatches, commandLine);
 
     private static (string? ExePath, string? Name, long? MemoryMB) InspectProcess(int pid)
     {
@@ -215,8 +240,41 @@ public sealed class Supervisor
         catch { return null; }
     }
 
-    private List<int> FindOwnedProcesses(ComponentDescriptor d) =>
-        Proc.FindOwnedPids(d, _root, _legacyRootPath);
+    private List<int> FindOwnedProcesses(ComponentDescriptor d)
+    {
+        if (d.CommandLineMarker is null)
+            return Proc.FindOwnedPids(d, _root, _legacyRootPath);
+
+        // 带标记组件（外部 java）：优先 pid 文件定位，避免每次快照都对全机 java 进程读命令行。
+        var result = new List<int>();
+        var info = ReadPidInfo(d);
+        if (info.Pid is int pid && IsProcessAlive(pid) &&
+            (info.StartTicks is not long expected || ProcessStartTicks(pid) == expected))
+        {
+            var (exe, name, _) = InspectProcess(pid);
+            if (IsOurs(d, exe, name, pidFileMatches: true, Proc.CommandLineOf(pid)))
+                result.Add(pid);
+        }
+        if (result.Count > 0) return result;
+
+        // 兜底：按进程名扫描并以命令行标记认领（启动期基线、停止残留检查用）。
+        foreach (var name in d.ProcessNames.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    string? path = null;
+                    try { path = p.MainModule?.FileName; } catch { }
+                    if (IsOurs(d, path, p.ProcessName, pidFileMatches: false, Proc.CommandLineOf(p.Id)))
+                        result.Add(p.Id);
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+        }
+        return result;
+    }
 
     /// <summary>
     /// 组件自身所有进程的工作集合计（不只端口占用进程）：
@@ -284,7 +342,7 @@ public sealed class Supervisor
         {
             var (exe, name, memory) = InspectProcess(saved);
             if ((exe is not null || name is not null) &&
-                IsOurs(d, exe, name, pidFileMatches: true))
+                IsOurs(d, exe, name, pidFileMatches: true, Proc.CommandLineOf(saved)))
             {
                 pid = saved;
                 procName = name;
@@ -297,7 +355,7 @@ public sealed class Supervisor
         if (configuredPort is int cp && listeners.TryGetValue(cp, out var ownerPid))
         {
             var (exe, name, memory) = InspectProcess(ownerPid);
-            if (IsOurs(d, exe, name, pidFileMatches: info.Pid == ownerPid))
+            if (IsOurs(d, exe, name, pidFileMatches: info.Pid == ownerPid, Proc.CommandLineOf(ownerPid)))
             {
                 pid = ownerPid;
                 procName = name;
@@ -474,6 +532,17 @@ public sealed class Supervisor
                     var status = doc.RootElement.TryGetProperty("status", out var s) ? s.GetString() : null;
                     return status is "yellow" or "green";
                 }
+                case HealthKind.NacosHealth:
+                {
+                    // 3.3.1 实测：GET /nacos/actuator/health 返回 {"status":"UP"}（免认证）；旧 readiness 路径已 404。
+                    if (_config.GetPort(d.Id) is not int port) return false;
+                    using var resp = await Http.GetAsync($"http://127.0.0.1:{port}/nacos/actuator/health", ct);
+                    if (!resp.IsSuccessStatusCode) return false;
+                    var json = await resp.Content.ReadAsStringAsync(ct);
+                    using var doc = JsonDocument.Parse(json);
+                    var status = doc.RootElement.TryGetProperty("status", out var s) ? s.GetString() : null;
+                    return string.Equals(status, "UP", StringComparison.OrdinalIgnoreCase);
+                }
                 default:
                     return true;
             }
@@ -511,6 +580,96 @@ public sealed class Supervisor
         }
         catch { }
         return "rabbit@localhost";
+    }
+
+    /// <summary>解析 Nacos 的 MySQL JDBC URL（托管 URL 的库名段为准绳）。纯函数可单测。</summary>
+    internal static (string Host, int Port, string Database) ParseNacosJdbcUrl(string url)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(url.Trim().Trim('"'),
+            @"^jdbc:mysql://([^/:?]+)(?::([0-9]+))?/([^?]+)");
+        if (!m.Success || !int.TryParse(m.Groups[2].Value, out var port)) port = 3306;
+        if (!m.Success)
+            throw new SupervisorException($"无法解析 Nacos 的 MySQL 连接 URL：{url}");
+        return (m.Groups[1].Value, port, m.Groups[3].Value);
+    }
+
+    internal static string BuildCreateDatabaseSql(string dbName) =>
+        $"CREATE DATABASE IF NOT EXISTS `{dbName}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci";
+
+    /// <summary>从 mysql 客户端合并输出（stdout+stderr，含密码警告行）中取第一个整数行。</summary>
+    internal static int? ParseMysqlCountOutput(string output) =>
+        output.Split('\n').Select(l => l.Trim())
+            .FirstOrDefault(l => int.TryParse(l, out _)) is { } t && int.TryParse(t, out var n) ? n : null;
+
+    internal string? ResolveMysqlExe()
+    {
+        var local = Path.Combine(_root.RootPath, "mysql", "bin", "mysql.exe");
+        return File.Exists(local) ? local : Proc.FindOnPath("mysql.exe");
+    }
+
+    /// <summary>
+    /// Nacos（MySQL 存储 + 自动建库开）启动前置：连接页面配置的 MySQL 建库（不存在时），
+    /// 核心表缺失时才导入官方 schema（官方脚本不保证幂等）。失败快速报错，不等启动超时。
+    /// </summary>
+    private async Task EnsureNacosMysqlReadyAsync(ComponentDescriptor d, CancellationToken ct)
+    {
+        if (d.Id != "nacos") return;
+        if (!string.Equals(_config.GetOption("nacos.storage"), "mysql", StringComparison.OrdinalIgnoreCase)) return;
+        if (string.Equals(_config.GetOption("nacos.db.auto-create"), "false", StringComparison.OrdinalIgnoreCase)) return;
+
+        const string urlKey = "nacos.plugin.datasource.db.url.0";
+        var doc = _config.GetDocument("nacos/conf/application.properties", ConfigFormat.Ini);
+        if (doc is null || !doc.TryGetValue(urlKey, out var url))
+            throw new SupervisorException("Nacos 自动建库中止：缺少 MySQL 连接配置（jdbc url），请在 Nacos 页面确认存储与连接信息后重试");
+        var (host, port, dbName) = ParseNacosJdbcUrl(url);
+        if (!System.Text.RegularExpressions.Regex.IsMatch(dbName, "^[A-Za-z0-9_]+$"))
+            throw new SupervisorException($"Nacos 自动建库中止：数据库名「{dbName}」不合法（仅允许字母数字下划线），请在页面修正后重试");
+        var user = _config.GetOption("nacos.db.user") ?? "root";
+        var password = _config.GetOption("nacos.db.password") ?? "";
+        var mysqlExe = ResolveMysqlExe()
+            ?? throw new SupervisorException("Nacos 自动建库中止：找不到 mysql 客户端（本工程 mysql\\bin\\mysql.exe 不存在且 PATH 无 mysql.exe），请先安装本工程 MySQL，或关闭自动建库后手动建库导表");
+
+        static string Tail(string s)
+        {
+            s = s.Trim();
+            return s.Length <= 400 ? s : s[^400..];
+        }
+
+        async Task<(int? Code, string Output)> RunMysqlAsync(string[] args, int timeoutMs)
+        {
+            var psi = Proc.Hidden(mysqlExe, args);
+            return await Proc.RunAsync(psi, timeoutMs, ct);
+        }
+
+        var create = await RunMysqlAsync(
+            ["-h", host, "-P", port.ToString(), "-u", user, $"--password={password}", "-e", BuildCreateDatabaseSql(dbName)], 30000);
+        if (create.Code != 0)
+            throw new SupervisorException($"Nacos 自动建库失败：连接 MySQL（{host}:{port}）建库未成功（退出码 {create.Code?.ToString() ?? "超时"}）。请确认所配 MySQL 已启动且账号密码正确，或关闭自动建库后手动处理。\r\n{Tail(create.Output)}");
+
+        var check = await RunMysqlAsync(
+            ["-h", host, "-P", port.ToString(), "-u", user, $"--password={password}", "-N", "-B", "-e",
+             $"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{dbName}' AND table_name='config_info';"], 30000);
+        var parsedCount = ParseMysqlCountOutput(check.Output);
+        if (check.Code != 0 || parsedCount is null)
+            throw new SupervisorException($"Nacos 自动建库中止：查询库 {dbName} 的表状态失败（退出码 {check.Code?.ToString() ?? "超时"}）。\r\n{Tail(check.Output)}");
+        var tableCount = parsedCount.Value;
+        if (tableCount > 0)
+        {
+            _log.Info($"Nacos 自动建库：库 {dbName} 已存在且核心表在，跳过导表");
+            return;
+        }
+
+        var schema = Path.Combine(d.DirPath(_root), "conf", "mysql-schema.sql");
+        if (!File.Exists(schema))
+            throw new SupervisorException($"Nacos 自动建库中止：找不到官方 schema 文件 {schema}，请执行修复后重试");
+        // 经标准输入喂入 schema（不拼 cmd 命令行，避开引号/重定向符冲突）；密码经 MYSQL_PWD 环境变量。
+        var importPsi = Proc.Hidden(mysqlExe,
+            ["-h", host, "-P", port.ToString(), "-u", user, dbName]);
+        importPsi.Environment["MYSQL_PWD"] = password;
+        var import = await Proc.RunAsync(importPsi, 120000, ct, stdinText: await File.ReadAllTextAsync(schema, ct));
+        if (import.ExitCode != 0)
+            throw new SupervisorException($"Nacos 自动建库失败：导入官方 schema 未成功（退出码 {import.ExitCode?.ToString() ?? "超时"}）。\r\n{Tail(import.Output)}");
+        _log.Info($"Nacos 自动建库：已创建库 {dbName} 并导入官方 schema");
     }
 
     /// <summary>
@@ -599,23 +758,25 @@ public sealed class Supervisor
     public string ErlangCookieFile => Path.Combine(_root.AppDir, "erlang-cookie", ".erlang.cookie");
 
     /// <summary>统一启动脚本写入：文件名 {id}-launch.cmd（es 除外沿用 es-launch.cmd），原子写防半截脚本。</summary>
-    private string WriteLaunchCmd(ComponentDescriptor d)
+    private string WriteLaunchCmd(ComponentDescriptor d, JavaRuntimeInfo? java = null)
     {
         var logDir = d.Id switch
         {
             "rabbitmq" => Path.Combine(_root.LogsDir, "rabbitmq"),
             "es" => Path.Combine(_root.LogsDir, "elasticsearch"),
+            "nacos" => Path.Combine(_root.LogsDir, "nacos"),
             _ => _root.LogsDir,
         };
         Directory.CreateDirectory(logDir);
         Directory.CreateDirectory(_root.RunDir);
         var launcher = Path.Combine(_root.RunDir, d.Id == "es" ? "es-launch.cmd" : $"{d.Id}-launch.cmd");
+        var heapMb = d.Id == "nacos" ? (_config.GetNumeric("nacos.heap") ?? 512) : 512;
         AtomicFile.WriteText(launcher,
-            LaunchScripts.Build(d, _root, d.Id == "rabbitmq" ? CookieValue() : ""), Encoding.ASCII);
+            LaunchScripts.Build(d, _root, d.Id == "rabbitmq" ? CookieValue() : "", java?.JavaHome ?? "", heapMb), Encoding.ASCII);
         return launcher;
     }
 
-    private int Launch(ComponentDescriptor d)
+    private int Launch(ComponentDescriptor d, JavaRuntimeInfo? java = null)
     {
         switch (d.StartKind)
         {
@@ -643,6 +804,15 @@ public sealed class Supervisor
                 Directory.CreateDirectory(Path.Combine(d.DirPath(_root), "logs"));
                 var launcher = WriteLaunchCmd(d);
                 return Proc.StartDetached(ComSpec(), ["/c", launcher], d.DirPath(_root));
+            }
+            case StartKind.NacosLaunchCmd:
+            {
+                var launcher = WriteLaunchCmd(d, java);
+                // JAVA_HOME 经环境块注入（解析结果可能含中文路径，不能内嵌进 ASCII 启动脚本）。
+                var env = java is null
+                    ? null
+                    : new Dictionary<string, string> { ["JAVA_HOME"] = java.JavaHome };
+                return Proc.StartDetached(ComSpec(), ["/c", launcher], d.DirPath(_root), env);
             }
             default:
                 return Proc.StartDetached(d.ExePath(_root), [], d.DirPath(_root));
@@ -682,7 +852,7 @@ public sealed class Supervisor
             if (listeners.TryGetValue(port, out var owner) && !Excluded(owner))
             {
                 var (exe, name, _) = InspectProcess(owner);
-                if (IsOurs(d, exe, name, SavedPid(d) == owner)) pids.Add(owner);
+                if (IsOurs(d, exe, name, SavedPid(d) == owner, Proc.CommandLineOf(owner))) pids.Add(owner);
             }
         }
 
@@ -702,7 +872,7 @@ public sealed class Supervisor
         if (ownerPid == launchedPid) return true;
         var (exe, name, _) = InspectProcess(ownerPid);
         if (!string.IsNullOrWhiteSpace(exe))
-            return IsOurs(d, exe, name, pidFileMatches: false);
+            return IsOurs(d, exe, name, pidFileMatches: false, Proc.CommandLineOf(ownerPid));
         // 路径不可读时退化为：同名进程且启动时间不早于本次启动（容差对齐 MySQL 父子进程处理）。
         if (name is null || !d.ProcessNames.Contains(name, StringComparer.OrdinalIgnoreCase)) return false;
         var startTicks = ProcessStartTicks(ownerPid);
@@ -776,13 +946,27 @@ public sealed class Supervisor
             if (d.HealthKind == HealthKind.RabbitApi && _config.GetSecondaryPort(id) is null)
                 throw new SupervisorException($"{d.Name} 管理台端口配置缺失或无效，无法启动");
 
+            JavaRuntimeInfo? javaInfo = null;
+            if (d.Id == "nacos")
+            {
+                // 外部 Java 每次启动复检（JAVA_HOME 可能已变化），不合格直接拒绝、不拉起进程。
+                var (info, error) = JavaRuntime.Resolve();
+                if (error is not null || info is null)
+                    throw new SupervisorException(error ?? "未找到合格的 Java 运行时");
+                javaInfo = info;
+                if (info.MajorVersion > 21)
+                    _log.Warn($"Nacos Java 主版本 {info.MajorVersion} 超出本程序已验证范围（≤21）：{info.JavaExe}");
+                _log.Info($"Nacos Java: {info.JavaExe}（主版本 {info.MajorVersion}）");
+                await EnsureNacosMysqlReadyAsync(d, cts.Token);
+            }
+
             await EnsureRabbitNodeAvailableAsync(d, cts.Token);
 
             cts.Token.ThrowIfCancellationRequested();
             progress?.Report(new OperationProgress(id, "starting", $"正在启动 {d.Name}..."));
             _log.Info($"启动 {d.Name}");
             var launchStartUtc = DateTime.UtcNow;
-            launchedPid = Launch(d);
+            launchedPid = Launch(d, javaInfo);
 
             var deadline = DateTime.UtcNow.AddSeconds(d.StartupTimeoutSec);
             while (DateTime.UtcNow < deadline)
@@ -908,7 +1092,7 @@ public sealed class Supervisor
             if (configuredPort is int cp && listeners.TryGetValue(cp, out var extPid))
             {
                 var (exe, name, _) = InspectProcess(extPid);
-                if (!IsOurs(d, exe, name, SavedPid(d) == extPid))
+                if (!IsOurs(d, exe, name, SavedPid(d) == extPid, Proc.CommandLineOf(extPid)))
                     throw new SupervisorException($"{d.Name} 端口 {cp} 被外部进程占用，拒绝停止");
             }
             try { File.Delete(PidFile(d)); } catch { }
@@ -995,7 +1179,7 @@ public sealed class Supervisor
             if (IsProcessAlive(ownerPid))
             {
                 var (p2, n2, _) = InspectProcess(ownerPid);
-                if (IsOurs(d, p2, n2, SavedPid(d) == ownerPid))
+                if (IsOurs(d, p2, n2, SavedPid(d) == ownerPid, Proc.CommandLineOf(ownerPid)))
                 {
                     await Proc.RunAsync(Proc.Hidden(taskkill,
                         ["/PID", ownerPid.ToString(), "/T", "/F"]), 30000, CancellationToken.None);
@@ -1016,14 +1200,14 @@ public sealed class Supervisor
         if (IsProcessAlive(ownerPid))
         {
             var (p5, n5, _) = InspectProcess(ownerPid);
-            if (IsOurs(d, p5, n5, pidFileMatches: true))
+            if (IsOurs(d, p5, n5, pidFileMatches: true, Proc.CommandLineOf(ownerPid)))
                 throw new SupervisorException($"{d.Name} 停止失败，进程 PID {ownerPid} 仍在运行");
         }
 
         if (port is int p6 && TcpTable.PortOwner(p6) is int stillOwner)
         {
             var (p7, n7, _) = InspectProcess(stillOwner);
-            if (IsOurs(d, p7, n7, SavedPid(d) == stillOwner))
+            if (IsOurs(d, p7, n7, SavedPid(d) == stillOwner, Proc.CommandLineOf(stillOwner)))
                 throw new SupervisorException($"{d.Name} 停止失败，端口 {p6} 仍被占用");
         }
 

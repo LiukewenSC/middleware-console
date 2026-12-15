@@ -8,9 +8,11 @@ public static class LaunchScripts
 {
     private const string Tail = "\r\n";
 
-    public static string Build(ComponentDescriptor d, RootContext root, string cookie = "")
+    public static string Build(ComponentDescriptor d, RootContext root, string cookie = "", string javaHome = "", int heapMb = 512)
     {
         _ = root;
+        _ = javaHome; // JAVA_HOME 经子进程环境块注入（可含中文路径），脚本本体保持纯 ASCII；javaHome 参数仅为调用方显式约定
+        var heap = Math.Clamp(heapMb, 256, 4096);
         // cookie 会拼进 set "...=..." 行：含引号/%/空白的非法值在这里直接拒绝，而不是生成坏脚本。
         if (d.Id == "rabbitmq" && cookie.Length > 0 &&
             !System.Text.RegularExpressions.Regex.IsMatch(cookie, "^[A-Za-z0-9_.@-]+$"))
@@ -43,6 +45,20 @@ public static class LaunchScripts
                 "@echo off",
                 "cd /d \"%~dp0..\\elasticsearch\" || exit /b 1",
                 "\"%~dp0..\\elasticsearch\\bin\\elasticsearch.bat\" >> \"%~dp0..\\logs\\elasticsearch\\console.out.log\" 2>> \"%~dp0..\\logs\\elasticsearch\\console.err.log\"",
+            ]) + Tail,
+            "nacos" => string.Join(Tail,
+            [
+                "@echo off",
+                "setlocal enabledelayedexpansion",
+                "cd /d \"%~dp0..\\nacos\" || exit /b 1",
+                "rem JAVA_HOME is injected via the child environment; PATH fallback strips trailing \\bin\\.",
+                "if not defined JAVA_HOME (",
+                "  for /f \"delims=\" %%J in ('where java.exe 2^>nul') do if not defined JAVA_TMP set \"JAVA_TMP=%%~dpJ\"",
+                "  if defined JAVA_TMP set \"JAVA_HOME=!JAVA_TMP:~0,-5!\"",
+                ")",
+                $"set \"CUSTOM_NACOS_MEMORY=-Xms{heap}m -Xmx{heap}m -Xmn{heap / 2}m\"",
+                // < NUL：官方 startup.cmd 在 java 退出后有 pause，隐藏启动时 stdin 重定向到 NUL 使其立即返回、不泄漏 launcher 进程。
+                "call \"%~dp0..\\nacos\\bin\\startup.cmd\" -m standalone < NUL >> \"%~dp0..\\logs\\nacos\\console.out.log\" 2>> \"%~dp0..\\logs\\nacos\\console.err.log\"",
             ]) + Tail,
             _ => string.Empty,
         };

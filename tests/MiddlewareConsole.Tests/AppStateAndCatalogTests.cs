@@ -41,7 +41,7 @@ public class AppStateAndCatalogTests : IDisposable
     {
         var catalog = Catalog.DefaultCatalog();
         catalog.Validate(); // 不抛即通过
-        Assert.Equal(5, catalog.Components.Count);
+        Assert.Equal(6, catalog.Components.Count);
         Assert.Contains(catalog.Components, c => c.Dependencies.Contains("erlang"));
 
         var missing = Catalog.DefaultCatalog();

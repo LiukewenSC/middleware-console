@@ -547,6 +547,18 @@ public sealed partial class MainForm
                 combo.Items.AddRange(key.Options!.Cast<object>().ToArray());
                 editor = combo;
             }
+            else if (key.Kind == "Text")
+            {
+                var tb = new TextBox
+                {
+                    Location = new Point(300, y),
+                    Width = 220,
+                    Font = Theme.Body,
+                    BackColor = Theme.Card,
+                };
+                if (key.IsPassword) tb.PasswordChar = '●';
+                editor = tb;
+            }
             else
             {
                 var num = new NumericUpDown

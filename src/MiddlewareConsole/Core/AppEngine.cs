@@ -437,6 +437,10 @@ public sealed class AppEngine
         }
 
         Config.SaveManagedBatch(changes);
+        // Nacos：数据库名是 sidecar 真源，JDBC URL 库名段随之同步（URL 本身不作托管键）。
+        var dbNameChange = changes.FirstOrDefault(c => string.Equals(c.KeyId, "nacos.db.name", StringComparison.OrdinalIgnoreCase));
+        if (dbNameChange.Option is not null)
+            Config.SyncNacosDatabaseUrl(dbNameChange.Option);
         }
         finally
         {
@@ -513,14 +517,26 @@ public sealed class AppEngine
             "redis" => $"redis://127.0.0.1:{port}/0  ·  无密码  ·  DB 0-15",
             "rabbitmq" => $"amqp://guest:guest@127.0.0.1:{port}/  ·  管理台 http://127.0.0.1:{Config.GetSecondaryPort(d.Id)?.ToString() ?? "配置无效"}",
             "es" => $"http://127.0.0.1:{port}  ·  无认证  ·  cluster local-dev",
+            "nacos" => NacosConnectionInfo(port.Value),
             _ => "",
         };
+    }
+
+    private string NacosConnectionInfo(int port)
+    {
+        var consolePort = Config.GetSecondaryPort("nacos")?.ToString() ?? "-";
+        var storage = Config.GetOption("nacos.storage") ?? "derby";
+        var storageText = string.Equals(storage, "mysql", StringComparison.OrdinalIgnoreCase)
+            ? $"MySQL 库 {Config.GetOption("nacos.db.name") ?? "nacos"}（自动建库：{Config.GetOption("nacos.db.auto-create") ?? "true"}；移除不删库）"
+            : "Derby 内置存储";
+        return $"服务端 http://127.0.0.1:{port}/nacos  ·  控制台 http://127.0.0.1:{consolePort}/  ·  管理员 nacos（首次打开控制台初始化密码）\r\n存储：{storageText}";
     }
 
     public string PortsText(ComponentDescriptor d) => d.Id switch
     {
         "rabbitmq" => $"{Config.GetPort(d.Id)?.ToString() ?? "-"}/{Config.GetSecondaryPort(d.Id)?.ToString() ?? "-"}",
         "es" => $"{Config.GetPort(d.Id)?.ToString() ?? "-"}/9300",
+        "nacos" => $"{Config.GetPort(d.Id)?.ToString() ?? "-"}/{Config.GetSecondaryPort(d.Id)?.ToString() ?? "-"}",
         _ => Config.GetPort(d.Id)?.ToString() ?? "-",
     };
 }

@@ -158,15 +158,18 @@ public sealed class Provisioner
     private readonly Supervisor _supervisor;
     private readonly DevLog _log;
     private readonly Func<bool>? _isReadOnly;
+    private readonly Func<(JavaRuntimeInfo? Info, string? Error)> _javaResolve;
 
     public Provisioner(RootContext root, Catalog catalog, Supervisor supervisor, DevLog log,
-        Func<bool>? isReadOnly = null)
+        Func<bool>? isReadOnly = null,
+        Func<(JavaRuntimeInfo? Info, string? Error)>? javaResolver = null)
     {
         _root = root;
         _catalog = catalog;
         _supervisor = supervisor;
         _log = log;
         _isReadOnly = isReadOnly;
+        _javaResolve = javaResolver ?? (() => JavaRuntime.Resolve());
     }
 
     /// <summary>只读门：与 Supervisor 同一回调约定，安装/移除入口（下载与解压之前）统一拦截。</summary>
@@ -321,6 +324,14 @@ public sealed class Provisioner
                         if (dst.EndsWith(".options", StringComparison.OrdinalIgnoreCase) && !StripUtf8Bom(dst))
                             _log.Warn($"修复恢复配置时 BOM 清理失败，ES 可能因此启动失败：{dst}");
                     }
+                    // 程序目录内的数据（如 Nacos 的 Derby 数据 nacos\data）整树拷回，不得随修复清空。
+                    foreach (var relDir in descriptor.PreserveDirsOnRepair)
+                    {
+                        var inner = InnerRel(descriptor, relDir);
+                        var src = Path.Combine(backupDir, inner);
+                        if (!Directory.Exists(src)) continue;
+                        CopyDirectory(src, Path.Combine(stagingDir, inner));
+                    }
                 }
 
                 Directory.Move(stagingDir, targetDir);
@@ -436,6 +447,17 @@ public sealed class Provisioner
         var prefix = d.DirName + "/";
         return (norm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? norm[prefix.Length..] : norm)
             .Replace('/', Path.DirectorySeparatorChar);
+    }
+
+    internal static void CopyDirectory(string srcDir, string dstDir)
+    {
+        Directory.CreateDirectory(dstDir);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(srcDir))
+        {
+            var dest = Path.Combine(dstDir, Path.GetFileName(entry));
+            if (Directory.Exists(entry)) CopyDirectory(entry, dest);
+            else File.Copy(entry, dest, overwrite: true);
+        }
     }
 
     /// <returns>true 表示已无 BOM（清理成功或本无 BOM）；false 表示读写失败，调用方记警告。</returns>
@@ -560,6 +582,13 @@ public sealed class Provisioner
         }
         else if (!options.Repair && Directory.Exists(descriptor.DirPath(_root)))
             problems.Add($"{descriptor.Name} 的目录 {descriptor.DirPath(_root)} 已存在但程序不完整（缺少主程序）；请先删除该残留目录后重试，或选择修复/重装");
+
+        // Nacos 依赖外部 JDK（官方包不自带）：解析不到合格 Java 直接在预检阻断，不下载组件包。
+        if (descriptor.Id == "nacos")
+        {
+            var (_, javaError) = _javaResolve();
+            if (javaError is not null) problems.Add(javaError);
+        }
 
         // 下载源可达（本地包跳过；_downloads 中已有校验通过的缓存包时也无需联网）
         if (options.LocalZipPath is null)
@@ -923,9 +952,47 @@ public sealed class Provisioner
                 var dir = d.DirPath(_root);
                 if (Directory.Exists(dir))
                 {
-                    try { Directory.Delete(dir, recursive: true); }
+                    // 数据位于程序目录内（nacos\data）的组件：未勾选删数据时先挪走数据、删程序后还原，
+                    // 保持“移除默认保数据”的通用语义。失败尽力还原再报错。
+                    string? preservedRoot = null;
+                    var moved = new List<(string TempDest, string RealSrc)>();
+                    try
+                    {
+                        if (!deleteData && d.PreserveDirsOnRepair.Length > 0)
+                        {
+                            preservedRoot = Path.Combine(_root.StagingDir, $"{id}-preserve-{Guid.NewGuid():N}");
+                            foreach (var relDir in d.PreserveDirsOnRepair)
+                            {
+                                var realSrc = Path.Combine(_root.RootPath, relDir.Replace('/', Path.DirectorySeparatorChar));
+                                if (!Directory.Exists(realSrc)) continue;
+                                var tempDest = Path.Combine(preservedRoot, InnerRel(d, relDir));
+                                Directory.CreateDirectory(Path.GetDirectoryName(tempDest)!);
+                                Directory.Move(realSrc, tempDest);
+                                moved.Add((tempDest, realSrc));
+                            }
+                        }
+                        Directory.Delete(dir, recursive: true);
+                        foreach (var (tempDest, realSrc) in moved)
+                        {
+                            Directory.CreateDirectory(Path.GetDirectoryName(realSrc)!);
+                            Directory.Move(tempDest, realSrc);
+                        }
+                        if (preservedRoot is not null) TryDeleteDir(preservedRoot);
+                    }
                     catch (IOException ex)
                     {
+                        foreach (var (tempDest, realSrc) in moved)
+                        {
+                            try
+                            {
+                                if (Directory.Exists(tempDest) && !Directory.Exists(realSrc))
+                                {
+                                    Directory.CreateDirectory(Path.GetDirectoryName(realSrc)!);
+                                    Directory.Move(tempDest, realSrc);
+                                }
+                            }
+                            catch { }
+                        }
                         throw new ProvisionException(
                             $"删除程序目录失败（可能有进程仍在引用，如 Erlang 的 epmd 守护进程）：{ex.Message}", inner: ex);
                     }
