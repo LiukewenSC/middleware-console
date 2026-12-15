@@ -79,7 +79,7 @@ public class NacosComponentTests : IDisposable
         // ConfigFiles 覆盖全部托管键文件
         var files = d.ConfigFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var k in d.ManagedKeys) Assert.Contains(k.FileRel, files);
-        Assert.Equal(8, d.ManagedKeys.Count);
+        Assert.Equal(10, d.ManagedKeys.Count);
     }
 
     [Fact]
@@ -157,7 +157,7 @@ public class NacosComponentTests : IDisposable
             "nacos.plugin.datasource.db.user=root\n" +
             "nacos.plugin.datasource.db.password=root\n");
         File.WriteAllText(Path.Combine(_dir, "nacos", "conf", "middlewareconsole.ini"),
-            "heap.mb=512m\ndb.name=nacos\ndb.auto-create=true\n");
+            "heap.mb=512m\ndb.host=127.0.0.1\ndb.port=3306\ndb.name=nacos\ndb.auto-create=true\n");
     }
 
     [Fact]
@@ -165,6 +165,11 @@ public class NacosComponentTests : IDisposable
     {
         var root = Root();
         WriteNacosConfigs();
+        // 本工程 MySQL 同为 3306：Nacos 的远程端口键不应触发本地监听端口重复错误。
+        Directory.CreateDirectory(Path.Combine(_dir, "mysql"));
+        var slash = root.ToSlash(root.RootPath);
+        File.WriteAllText(Path.Combine(_dir, "mysql", "my.ini"),
+            $"[mysqld]\nbasedir={slash}/mysql\ndatadir={slash}/data/mysql\nport=3306\ninnodb_buffer_pool_size=64M\nperformance_schema=OFF\nlog_error={slash}/logs/mysql-error.log\n[client]\nport=3306\n");
         var store = new ConfigStore(root);
         store.Reload();
         Assert.False(store.ErrorsForComponent(Nacos()).Any(),
@@ -180,7 +185,7 @@ public class NacosComponentTests : IDisposable
         Assert.Equal("mydb", store.GetOption("nacos.db.name"));
         Assert.Equal("p a s s", store.GetOption("nacos.db.password"));
 
-        Assert.True(store.SyncNacosDatabaseUrl("mydb"));
+        Assert.True(store.SyncNacosDatabaseConnection("127.0.0.1", 3306, "mydb"));
         Assert.Contains("# stock comment", File.ReadAllText(Path.Combine(_dir, "nacos", "conf", "application.properties")));
         var doc = store.GetDocument("nacos/conf/application.properties", ConfigFormat.Ini)!;
         Assert.True(doc.TryGetValue("nacos.plugin.datasource.db.url.0", out var url));
@@ -212,6 +217,8 @@ public class NacosComponentTests : IDisposable
         var sidecar = File.ReadAllText(Path.Combine(_dir, "nacos", "conf", "middlewareconsole.ini"));
         Assert.Contains("heap.mb=512m", sidecar);
         Assert.Contains("db.auto-create=true", sidecar);
+        Assert.Contains("db.host=127.0.0.1", sidecar);
+        Assert.Contains("db.port=3307", sidecar);
 
         // repair：密钥不轮换
         var text = File.ReadAllText(props).Replace(tok, "KEEP-TOKEN-SECRET-VALUE-1234567890");
@@ -305,7 +312,7 @@ public class NacosComponentTests : IDisposable
 
         engine.Config.SaveManagedBatch([("nacos.storage", 0, "mysql")]);
         var mysql = engine.ConnectionInfo(Nacos());
-        Assert.Contains("MySQL 库 nacos", mysql);
+        Assert.Contains("MySQL 127.0.0.1:3306/nacos", mysql);
         Assert.Contains("移除不删库", mysql);
     }
 
@@ -313,5 +320,54 @@ public class NacosComponentTests : IDisposable
     public void CliUsage_MentionsNacos()
     {
         Assert.Contains("nacos", MiddlewareConsole.Cli.CliRunner.Usage);
+    }
+
+    [Fact]
+    public void Templates_Nacos_RepairBackfillsHostPortFromExistingRemoteUrl()
+    {
+        var root = Root();
+        Directory.CreateDirectory(Path.Combine(_dir, "nacos", "conf"));
+        var props = Path.Combine(_dir, "nacos", "conf", "application.properties");
+        File.WriteAllText(props,
+            "nacos.server.main.port=8848\nnacos.console.port=8080\n" +
+            "nacos.plugin.datasource.db.url.0=jdbc:mysql://db.remote.example:3307/remotedb?characterEncoding=utf8&connectTimeout=1000\n" +
+            "nacos.plugin.datasource.db.user=svc\nnacos.plugin.datasource.db.password=pw\n" +
+            "nacos.core.auth.server.identity.key=k\nnacos.core.auth.server.identity.value=v\n" +
+            "nacos.plugin.auth.nacos.token.secret.key=tok\n");
+        // 旧 sidecar：没有 host/port/db.name
+        File.WriteAllText(Path.Combine(_dir, "nacos", "conf", "middlewareconsole.ini"),
+            "heap.mb=512m\ndb.auto-create=true\n");
+
+        Templates.WriteAll(Nacos(), root, overwrite: false);
+
+        var sidecar = File.ReadAllText(Path.Combine(_dir, "nacos", "conf", "middlewareconsole.ini"));
+        Assert.Contains("db.host=db.remote.example", sidecar);
+        Assert.Contains("db.port=3307", sidecar);
+        Assert.Contains("db.name=remotedb", sidecar);
+        var doc = ConfigDocument.Load(props, ConfigFormat.Ini);
+        Assert.True(doc.TryGetValue("nacos.plugin.datasource.db.url.0", out var url));
+        Assert.StartsWith("jdbc:mysql://db.remote.example:3307/remotedb?", url);
+    }
+
+    [Fact]
+    public async Task SaveConfig_RemoteHostPortSyncsJdbcUrl()
+    {
+        var root = Root();
+        root.EnsureLayout();
+        Directory.CreateDirectory(Path.Combine(_dir, "nacos", "bin"));
+        File.WriteAllText(Path.Combine(_dir, "nacos", "bin", "startup.cmd"), "x");
+        WriteNacosConfigs();
+        var engine = new AppEngine(root);
+
+        await engine.SaveConfigAsync(
+            [("nacos.storage", 0, "mysql"), ("nacos.db.host", 0, "db.example.com"), ("nacos.db.port", 3307, null), ("nacos.db.name", 0, "remotedb")],
+            restartAffected: false);
+
+        var doc = engine.Config.GetDocument("nacos/conf/application.properties", ConfigFormat.Ini)!;
+        Assert.True(doc.TryGetValue("nacos.plugin.datasource.db.url.0", out var url));
+        Assert.StartsWith("jdbc:mysql://db.example.com:3307/remotedb?characterEncoding=utf8&connectTimeout=1000", url);
+        Assert.Equal("db.example.com", engine.Config.GetOption("nacos.db.host"));
+        Assert.Equal(3307, engine.Config.GetNumeric("nacos.db.port"));
+        Assert.Contains("db.example.com:3307/remotedb", engine.ConnectionInfo(Nacos()));
     }
 }

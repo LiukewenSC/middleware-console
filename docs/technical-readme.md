@@ -141,12 +141,12 @@ MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 | Elasticsearch | `http.port` | `elasticsearch\config\elasticsearch.yml` | 9200 |
 | Nacos | `heap.mb`（sidecar，非官方键） | `nacos\conf\middlewareconsole.ini` | 512m |
 | Nacos | `nacos.server.main.port` / `nacos.console.port` | `nacos\conf\application.properties` | 8848 / 8080 |
-| Nacos | 存储类型 `derby`/`mysql`、数据库名、MySQL 用户/密码、自动创建数据库 | 同上 + sidecar | derby / nacos / root / root / true |
+| Nacos | 存储类型 `derby`/`mysql`、MySQL 主机/端口、数据库名、MySQL 用户/密码、自动创建数据库 | 同上 + sidecar | derby / 127.0.0.1 / 3306 / nacos / root / root / true |
 
 Nacos 专项说明：
 
 - 只支持 standalone 单机模式。官方包不自带 JDK，程序从 `JAVA_HOME`（兜底 PATH 的 `java.exe`）解析，必须为 JDK 17+，不满足时安装预检与启动都会明确报错；不会自动下载 JDK，Java 主版本超过 21 未验证、仅告警。
-- 存储默认 Derby（数据在 `nacos\data\`，修复时保留）；切换到 MySQL 后，连接信息默认回填本工程 MySQL（端口读 `mysql\my.ini`），数据库名、用户、密码可在页面改。自动建库开启时，首次启动会建库并在核心表缺失时导入官方 schema，已有表不重复导入；移除 Nacos 不会删除外部数据库。
+- 存储默认 Derby（数据经程序内 `nacos\data\` 联接落到根目录 `data\nacos\`，与其他组件一样整目录拷贝即可迁移，修复不丢数据）；切换到 MySQL 后，连接信息默认回填本工程 MySQL（主机 `127.0.0.1`、端口读 `mysql\my.ini`），主机、端口、数据库名、用户、密码都可在页面改，JDBC URL 由页面键同步拼装，远程 MySQL 直接填远程主机/端口即可。自动建库开启时，首次启动会连上所配 MySQL（本地或远程）建库并在核心表缺失时导入官方 schema，已有表不重复导入；移除 Nacos 不会删除外部数据库。旧安装（数据还在 `nacos\data\`）执行一次修复即迁入 `data\nacos\`。
 - 服务端口 8848、控制台端口 8080（派生 9848/9849/7848 由 Nacos 推导）。首次打开控制台需初始化管理员密码（用户名 `nacos`，密码由你在向导中设定）。页面「预计空闲占用」中 Nacos 堆按 ≈290MB 基线 + 堆大小估算（512m 堆实测稳态工作集约 805MB）。
 - 进程归属：Nacos 使用系统 JDK 的 `java.exe`（不在根目录内），程序以 pid 文件与命令行包含 `nacos-server.jar` 路径认领实例，不会误停 Elasticsearch 的 Java 进程。
 
@@ -165,7 +165,7 @@ Nacos 专项说明：
 
 ## 测试
 
-- `dotnet test`：132 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、RabbitMQ 独立节点名、状态文件损坏识别、catalog 校验，以及 Nacos 的清单合并、Java 版本解析、jar 清单版本探测、Text 托管键与 URL 同步、模板密钥、归属判定。
+- `dotnet test`：134 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、RabbitMQ 独立节点名、状态文件损坏识别、catalog 校验，以及 Nacos 的清单合并、Java 版本解析、jar 清单版本探测、Text/远程端口托管键与 JDBC URL 同步、模板密钥、归属判定与批量保存同文件多键。
 - 隔离运行时 `runtime\test-runtime`：四个组件均已安装并完成启停/配置/搬家验证，可直接试用；该目录已 gitignore，可随时删除。
 - 端到端已覆盖：本地 zip 安装（Redis/MySQL/Erlang+RabbitMQ/ES）、冒烟验证、修复保留配置、GUI 首页/中间件页启停、单实例与托盘唤起、每组件配置保存、搬家修复、分发包在空目录自举。
 

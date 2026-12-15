@@ -965,6 +965,8 @@ public sealed class Provisioner
                             {
                                 var realSrc = Path.Combine(_root.RootPath, relDir.Replace('/', Path.DirectorySeparatorChar));
                                 if (!Directory.Exists(realSrc)) continue;
+                                // 联接（junction）指向根 data\ 下的真实目录：目标不随程序目录被删，无需挪动。
+                                if ((File.GetAttributes(realSrc) & FileAttributes.ReparsePoint) != 0) continue;
                                 var tempDest = Path.Combine(preservedRoot, InnerRel(d, relDir));
                                 Directory.CreateDirectory(Path.GetDirectoryName(tempDest)!);
                                 Directory.Move(realSrc, tempDest);

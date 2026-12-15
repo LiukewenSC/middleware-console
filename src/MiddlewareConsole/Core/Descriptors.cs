@@ -56,7 +56,7 @@ public sealed class ManagedKeyDef
         {
             "Text" => optionValue ?? "",
             "Enum" => CanonicalOption(optionValue),
-            "Port" => ((long)Math.Round(numericValue)).ToString(),
+            "Port" or "RemotePort" => ((long)Math.Round(numericValue)).ToString(),
             "HostPort" => $"127.0.0.1:{((long)Math.Round(numericValue))}",
             "MemoryMB" => $"{((long)Math.Round(numericValue))}{Suffix}",
             "HeapMB" => $"{((long)Math.Round(numericValue))}m",
@@ -77,6 +77,7 @@ public sealed class ManagedKeyDef
                     ? (null, Options.First(o => string.Equals(o, value, StringComparison.OrdinalIgnoreCase)))
                     : (null, null);
             case "Port":
+            case "RemotePort":
                 return int.TryParse(value, out var p) ? (p, null) : (null, null);
             case "HostPort":
             {
@@ -399,7 +400,7 @@ public static class Descriptors
             StopKind = StopKind.TaskKillTree,
             HealthKind = HealthKind.NacosHealth,
             StartupTimeoutSec = 120,
-            DataRel = "nacos/data",
+            DataRel = "data/nacos",
             MainLogRel = "logs/nacos/console.out.log",
             LogDirRel = "nacos/logs",
             PreserveDirsOnRepair = ["nacos/data"],
@@ -434,6 +435,19 @@ public static class Descriptors
                     Id = "nacos.storage", ComponentId = "nacos", Label = "存储类型",
                     FileRel = "nacos/conf/application.properties", Format = ConfigFormat.Ini, ConfigKey = "nacos.plugin.datasource-dialect.type",
                     Kind = "Enum", Options = ["derby", "mysql"],
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.db.host", ComponentId = "nacos", Label = "MySQL 主机",
+                    FileRel = "nacos/conf/middlewareconsole.ini", Format = ConfigFormat.Ini, ConfigKey = "db.host",
+                    Kind = "Text", Pattern = "^[^\\s/:?]+$",
+                },
+                new ManagedKeyDef
+                {
+                    Id = "nacos.db.port", ComponentId = "nacos", Label = "MySQL 端口",
+                    FileRel = "nacos/conf/middlewareconsole.ini", Format = ConfigFormat.Ini, ConfigKey = "db.port",
+                    // RemotePort：远程连接端点端口，不参与本地监听端口冲突/保留端口检查。
+                    Kind = "RemotePort", Min = 1, Max = 65535,
                 },
                 new ManagedKeyDef
                 {

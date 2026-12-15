@@ -48,6 +48,7 @@ public sealed class RootContext
                      AppDir, DataDir, LogsDir, RunDir, DownloadsDir, StagingDir, ToolLogDir,
                      Path.Combine(DataDir, "mysql"), Path.Combine(DataDir, "redis"),
                      Path.Combine(DataDir, "rabbitmq"), Path.Combine(DataDir, "elasticsearch"),
+                     Path.Combine(DataDir, "nacos"),
                      Path.Combine(LogsDir, "elasticsearch"), Path.Combine(LogsDir, "rabbitmq"),
                      Path.Combine(LogsDir, "nacos"),
                  })

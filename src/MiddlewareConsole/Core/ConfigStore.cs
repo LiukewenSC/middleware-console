@@ -328,8 +328,13 @@ public sealed class ConfigStore
         {
             foreach (var (def, encoded) in planned)
             {
-                var doc = GetDocument(def.FileRel, def.Format, reload: true)
+                // 同一文件多键必须复用批次内的同一文档：逐键 reload:true 会重新读盘，把先前键的内存改动冲掉，只剩最后一个生效。
+                if (!touched.TryGetValue(def.FileRel, out var doc))
+                {
+                    doc = GetDocument(def.FileRel, def.Format, reload: true)
                           ?? throw new InvalidOperationException($"配置文件不存在或不可读：{def.FileRel}（{_errors.GetValueOrDefault(def.FileRel, "")}）");
+                    touched[def.FileRel] = doc;
+                }
                 var value = encoded;
                 if (def.Kind == "HostPort" && doc.TryGetValue(def.ConfigKey, out var currentRaw, def.Section))
                 {
@@ -400,16 +405,17 @@ public sealed class ConfigStore
         Reload();
     }
 
-    /// <summary>Nacos 专用同步：页面改数据库名后，把 application.properties 中 JDBC URL 的库名段同步为新名（其余部分不动）。</summary>
-    public bool SyncNacosDatabaseUrl(string dbName)
+    /// <summary>Nacos 专用同步：页面改主机/端口/数据库名后，由三者拼装 JDBC URL（保留既有参数串；URL 缺失时按官方参数补齐）。</summary>
+    public bool SyncNacosDatabaseConnection(string host, int port, string dbName)
     {
         const string fileRel = "nacos/conf/application.properties";
         const string urlKey = "nacos.plugin.datasource.db.url.0";
         var doc = GetDocument(fileRel, ConfigFormat.Ini, reload: true);
-        if (doc is null || !doc.TryGetValue(urlKey, out var current)) return false;
-        var replaced = Templates.ReplaceDatabaseInJdbcUrl(current, dbName);
-        if (replaced is null || string.Equals(replaced, current, StringComparison.Ordinal)) return false;
-        doc.SetValue(urlKey, replaced, allOccurrences: true);
+        if (doc is null) return false;
+        var current = doc.TryGetValue(urlKey, out var c) ? c : null;
+        var composed = Templates.ComposeNacosJdbcUrl(host, port, dbName, current);
+        if (string.Equals(composed, current, StringComparison.Ordinal)) return false;
+        doc.SetValue(urlKey, composed, allOccurrences: true);
         doc.Save(Abs(fileRel));
         Reload();
         return true;

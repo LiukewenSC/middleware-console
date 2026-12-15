@@ -437,10 +437,14 @@ public sealed class AppEngine
         }
 
         Config.SaveManagedBatch(changes);
-        // Nacos：数据库名是 sidecar 真源，JDBC URL 库名段随之同步（URL 本身不作托管键）。
-        var dbNameChange = changes.FirstOrDefault(c => string.Equals(c.KeyId, "nacos.db.name", StringComparison.OrdinalIgnoreCase));
-        if (dbNameChange.Option is not null)
-            Config.SyncNacosDatabaseUrl(dbNameChange.Option);
+        // Nacos：主机/端口/库名以 sidecar 为真源，JDBC URL 由三者拼装同步（URL 本身不作托管键，支持远程 MySQL）。
+        if (changes.Any(c => c.KeyId is "nacos.db.host" or "nacos.db.port" or "nacos.db.name"))
+        {
+            var host = Config.GetOption("nacos.db.host") ?? "127.0.0.1";
+            var port = Config.GetNumeric("nacos.db.port") ?? 3306;
+            var dbName = Config.GetOption("nacos.db.name") ?? "nacos";
+            Config.SyncNacosDatabaseConnection(host, port, dbName);
+        }
         }
         finally
         {
@@ -527,7 +531,7 @@ public sealed class AppEngine
         var consolePort = Config.GetSecondaryPort("nacos")?.ToString() ?? "-";
         var storage = Config.GetOption("nacos.storage") ?? "derby";
         var storageText = string.Equals(storage, "mysql", StringComparison.OrdinalIgnoreCase)
-            ? $"MySQL 库 {Config.GetOption("nacos.db.name") ?? "nacos"}（自动建库：{Config.GetOption("nacos.db.auto-create") ?? "true"}；移除不删库）"
+            ? $"MySQL {Config.GetOption("nacos.db.host") ?? "127.0.0.1"}:{Config.GetNumeric("nacos.db.port") ?? 3306}/{Config.GetOption("nacos.db.name") ?? "nacos"}（自动建库：{Config.GetOption("nacos.db.auto-create") ?? "true"}；移除不删库）"
             : "Derby 内置存储";
         return $"服务端 http://127.0.0.1:{port}/nacos  ·  控制台 http://127.0.0.1:{consolePort}/  ·  管理员 nacos（首次打开控制台初始化密码）\r\n存储：{storageText}";
     }

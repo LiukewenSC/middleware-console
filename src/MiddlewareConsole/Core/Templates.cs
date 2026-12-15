@@ -148,9 +148,22 @@ public static class Templates
             """, overwrite);
     }
 
-    /// <summary>Nacos JDBC URL（库名段唯一可变部分）。</summary>
+    /// <summary>Nacos JDBC URL（主机/端口/库名由页面托管键拼装，参数部分沿用现 URL 或官方默认）。</summary>
+    internal static string ComposeNacosJdbcUrl(string host, int port, string dbName, string? existingUrl = null)
+    {
+        var query = "";
+        if (existingUrl is not null)
+        {
+            var q = existingUrl.IndexOf('?');
+            if (q >= 0) query = existingUrl[q..];
+        }
+        if (query.Length == 0)
+            query = "?characterEncoding=utf8&connectTimeout=1000&socketTimeout=3000&autoReconnect=true&useUnicode=true&useSSL=false&serverTimezone=UTC";
+        return $"jdbc:mysql://{host}:{port}/{dbName}{query}";
+    }
+
     internal static string ComposeNacosJdbcUrl(string dbName, int mysqlPort) =>
-        $"jdbc:mysql://127.0.0.1:{mysqlPort}/{dbName}?characterEncoding=utf8&connectTimeout=1000&socketTimeout=3000&autoReconnect=true&useUnicode=true&useSSL=false&serverTimezone=UTC";
+        ComposeNacosJdbcUrl("127.0.0.1", mysqlPort, dbName);
 
     /// <summary>把 JDBC URL 的库名段替换为新名（保留主机/端口/参数），无法识别返回 null。</summary>
     internal static string? ReplaceDatabaseInJdbcUrl(string url, string dbName)
@@ -182,20 +195,27 @@ public static class Templates
         return 3306;
     }
 
-    private static string? ReadSimpleIniValue(string path, string key)
+    /// <summary>
+    /// Derby 数据默认落到根 data\nacos：官方按 nacos.home 推导数据路径无法直接配置，
+    /// 故在程序内 nacos\data 建目录联接指向根 data\nacos（升级程序时只拷 data\ 即可）。既有真实目录先把内容搬过去再联接（旧装迁移）。
+    /// </summary>
+    private static void EnsureNacosDataJunction(RootContext root, string progDir)
     {
-        try
+        var progData = Path.Combine(progDir, "data");
+        var realData = root.Combine("data", "nacos");
+        Directory.CreateDirectory(realData);
+        if (Directory.Exists(progData))
         {
-            if (!File.Exists(path)) return null;
-            foreach (var raw in File.ReadAllLines(path))
-            {
-                var eq = raw.IndexOf('=');
-                if (eq > 0 && string.Equals(raw[..eq].Trim(), key, StringComparison.OrdinalIgnoreCase))
-                    return raw[(eq + 1)..].Trim();
-            }
+            var info = new DirectoryInfo(progData);
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0) return; // 已有联接（含自定义指向）保留
+            Provisioner.CopyDirectory(progData, realData);
+            Directory.Delete(progData, recursive: true);
         }
-        catch { }
-        return null;
+        var psi = Proc.Hidden(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            ["/c", "mklink", "/J", progData, realData]);
+        var (code, output) = Proc.RunAsync(psi, 30000).GetAwaiter().GetResult();
+        if (code != 0 || !Directory.Exists(progData))
+            throw new InvalidOperationException($"创建 Nacos 数据目录联接失败（{progData} -> {realData}）：{output.Trim()}");
     }
 
     private static void WriteNacos(RootContext root, bool overwrite)
@@ -206,16 +226,51 @@ public static class Templates
         if (!File.Exists(propsPath))
             throw new InvalidOperationException($"Nacos 配置文件不存在：{propsPath}（压缩包布局异常）");
 
-        // sidecar：非官方的页面键（堆/库名/自动建库）。repair 时不覆盖既有值。
-        var sidecarPath = Path.Combine(progDir, "conf", "middlewareconsole.ini");
-        var dbName = ReadSimpleIniValue(sidecarPath, "db.name") ?? "nacos";
-        if (!System.Text.RegularExpressions.Regex.IsMatch(dbName, "^[A-Za-z0-9_]+$")) dbName = "nacos";
-        Write(sidecarPath,
-            "heap.mb=512m\ndb.name=nacos\ndb.auto-create=true\n", overwrite);
-
         // 官方 stock 配置只保真改值、不整文件覆盖。
         var doc = ConfigDocument.Load(propsPath, ConfigFormat.Ini);
         string? GetVal(string key) => doc.TryGetValue(key, out var v) ? v : null;
+
+        // 既有 URL（若有）是迁移时的默认来源：旧 sidecar 没有主机/端口键时从 URL 反推，避免覆盖用户已手改的远程连接。
+        string defaultHost = "127.0.0.1";
+        var defaultPort = ReadProjectMysqlPort(root);
+        var defaultDb = "nacos";
+        var existingUrl = GetVal("nacos.plugin.datasource.db.url.0");
+        if (existingUrl is not null)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(existingUrl.Trim().Trim('"'),
+                @"^jdbc:mysql://([^/:?]+)(?::([0-9]+))?/([^?]+)");
+            if (m.Success)
+            {
+                defaultHost = m.Groups[1].Value;
+                if (int.TryParse(m.Groups[2].Value, out var p) && p is > 0 and <= 65535) defaultPort = p;
+                if (System.Text.RegularExpressions.Regex.IsMatch(m.Groups[3].Value, "^[A-Za-z0-9_]+$"))
+                    defaultDb = m.Groups[3].Value;
+            }
+        }
+
+        // sidecar：非官方的页面键（堆/主机/端口/库名/自动建库）。repair 时不覆盖既有值，仅补缺失键。
+        var sidecarPath = Path.Combine(progDir, "conf", "middlewareconsole.ini");
+        Write(sidecarPath,
+            $"heap.mb=512m\ndb.host={defaultHost}\ndb.port={defaultPort}\ndb.name={defaultDb}\ndb.auto-create=true\n", overwrite);
+        var sideDoc = ConfigDocument.Load(sidecarPath, ConfigFormat.Ini);
+        void EnsureSideKey(string key, string value)
+        {
+            if (!sideDoc.TryGetValue(key, out var v) || string.IsNullOrWhiteSpace(v))
+                sideDoc.SetValue(key, value, allOccurrences: true);
+        }
+        EnsureSideKey("heap.mb", "512m");
+        EnsureSideKey("db.host", defaultHost);
+        EnsureSideKey("db.port", defaultPort.ToString());
+        EnsureSideKey("db.name", defaultDb);
+        EnsureSideKey("db.auto-create", "true");
+        sideDoc.Save(sidecarPath);
+        string SideVal(string key) => sideDoc.TryGetValue(key, out var v) ? v.Trim() : "";
+        var effHost = SideVal("db.host");
+        var effPort = int.TryParse(SideVal("db.port"), out var ep) && ep is > 0 and <= 65535 ? ep : defaultPort;
+        var effDb = SideVal("db.name");
+        if (!System.Text.RegularExpressions.Regex.IsMatch(effDb, "^[A-Za-z0-9_]+$")) effDb = defaultDb;
+        if (string.IsNullOrWhiteSpace(effHost)) effHost = defaultHost;
+
         void Set(string key, string value, bool force)
         {
             if (force || string.IsNullOrWhiteSpace(GetVal(key)))
@@ -226,7 +281,7 @@ public static class Templates
         Set("nacos.console.port", "8080", overwrite);
         Set("nacos.plugin.datasource-dialect.type", "derby", overwrite);
         Set("nacos.plugin.datasource.db.num", "1", overwrite);
-        Set("nacos.plugin.datasource.db.url.0", ComposeNacosJdbcUrl(dbName, ReadProjectMysqlPort(root)), overwrite);
+        Set("nacos.plugin.datasource.db.url.0", ComposeNacosJdbcUrl(effHost, effPort, effDb, existingUrl), overwrite);
         Set("nacos.plugin.datasource.db.user", "root", overwrite);
         // 密码允许空值（本地空密码）：仅键缺失时补默认，不把用户故意清空的密码改回去。
         if (overwrite || GetVal("nacos.plugin.datasource.db.password") is null)
@@ -249,6 +304,7 @@ public static class Templates
                 Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)), allOccurrences: true);
         }
         doc.Save(propsPath);
+        EnsureNacosDataJunction(root, progDir);
     }
 
     private static void WriteRabbit(RootContext root, bool overwrite)

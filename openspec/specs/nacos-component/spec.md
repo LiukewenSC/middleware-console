@@ -89,7 +89,7 @@ Nacos SHALL 始终以 standalone 单机模式运行（永不集群），并在�
 
 ### Requirement: 存储选择与连接默认回填
 
-存储类型 SHALL 可在页面选择 Derby（默认，单机内置）或 MySQL。选 MySQL 时模板 SHALL 默认回填本工程 MySQL 连接（端口读 `mysql\my.ini`，缺失时 3306；用户/密码 `root/root`）；数据库名 SHALL 为页面可选文本（仅字母数字下划线），保存时 JDBC URL 的库名段 SHALL 与之同步。
+存储类型 SHALL 可在页面选择 Derby（默认，单机内置）或 MySQL。选 MySQL 时模板 SHALL 默认回填本工程 MySQL 连接（主机 `127.0.0.1`、端口读 `mysql\my.ini` 缺失时 3306；用户/密码 `root/root`）；主机、端口与数据库名 SHALL 为页面可选编辑项（库名仅字母数字下划线），保存时 JDBC URL SHALL 由主机/端口/库名同步拼装，允许填写远程 MySQL 地址。
 
 #### Scenario: 默认 Derby 独立可用
 
@@ -105,6 +105,11 @@ Nacos SHALL 始终以 standalone 单机模式运行（永不集群），并在�
 
 - **WHEN** 用户填写含连字符或空格的数据库名并保存
 - **THEN** 保存被拒绝并说明命名规则，配置文件不被改写
+
+#### Scenario: 使用远程 MySQL
+
+- **WHEN** 用户在页面把 MySQL 主机改为远程地址并填写端口后保存
+- **THEN** JDBC URL 同步为该远程地址，自动建库（开启时）连接该远程实例
 
 ### Requirement: 自动建库与导表
 
