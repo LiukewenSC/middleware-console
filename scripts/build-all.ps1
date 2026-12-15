@@ -15,7 +15,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1 -Version 1.1.0 -SkipBundledDownloads
 #>
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "",
     [string]$Configuration = "Release",
     [switch]$SkipBundledDownloads,
     [switch]$SkipInstaller,
@@ -23,10 +23,24 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Version must be x.y.z or x.y.z.w: $Version" }
-$viVersion = if (($Version.Split('.').Count) -eq 3) { "$Version.0" } else { $Version }
 
 $repo = Split-Path -Parent $PSScriptRoot
+
+# Default version comes from the nearest reachable git tag (e.g. v1.1.0 -> 1.1.0),
+# falling back to 1.0.0 when git/tags are unavailable. Pass -Version to override.
+if (-not $Version) {
+    $Version = "1.0.0"
+    try {
+        $tag = & git -C $repo describe --tags --abbrev=0 2>$null
+        if ($LASTEXITCODE -eq 0 -and $tag) {
+            $candidate = $tag.Trim() -replace '^v', ''
+            if ($candidate -match '^\d+\.\d+\.\d+(\.\d+)?$') { $Version = $candidate }
+        }
+    } catch { }
+    Write-Host "Version resolved from git tag: $Version (use -Version to override)"
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Version must be x.y.z or x.y.z.w: $Version" }
+$viVersion = if (($Version.Split('.').Count) -eq 3) { "$Version.0" } else { $Version }
 $buildRoot = Join-Path $repo "artifacts\build\$Version"
 $cacheDir = Join-Path $repo "artifacts\cache\downloads"
 $toolsDir = Join-Path $repo "artifacts\tools"

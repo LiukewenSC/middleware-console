@@ -6,12 +6,24 @@
   powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
 #>
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "",
     [string]$Configuration = "Release"
 )
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
+
+# Default version from nearest reachable git tag (fallback 1.0.0); -Version overrides.
+if (-not $Version) {
+    $Version = "1.0.0"
+    try {
+        $tag = & git -C $repo describe --tags --abbrev=0 2>$null
+        if ($LASTEXITCODE -eq 0 -and $tag) {
+            $candidate = $tag.Trim() -replace '^v', ''
+            if ($candidate -match '^\d+\.\d+\.\d+(\.\d+)?$') { $Version = $candidate }
+        }
+    } catch { }
+}
 $publishDir = Join-Path $repo "artifacts\release"
 $distDir = Join-Path $repo "artifacts\dist"
 $zipPath = Join-Path $repo "artifacts\MiddlewareConsole-$Version-win-x64.zip"
