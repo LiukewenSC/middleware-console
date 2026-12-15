@@ -11,6 +11,10 @@ public static class LaunchScripts
     public static string Build(ComponentDescriptor d, RootContext root, string cookie = "")
     {
         _ = root;
+        // cookie 会拼进 set "...=..." 行：含引号/%/空白的非法值在这里直接拒绝，而不是生成坏脚本。
+        if (d.Id == "rabbitmq" && cookie.Length > 0 &&
+            !System.Text.RegularExpressions.Regex.IsMatch(cookie, "^[A-Za-z0-9_.@-]+$"))
+            throw new ArgumentException($"Erlang cookie 包含不合法字符（仅允许字母数字与 _ . @ -）：{cookie}");
         return d.Id switch
         {
             "mysql" => string.Join(Tail,

@@ -18,11 +18,13 @@ public enum ConfigFormat
 public sealed class ConfigDocument
 {
     public ConfigFormat Format { get; }
-    public Encoding Encoding { get; private set; }
+    public Encoding Encoding { get; private set; } = new UTF8Encoding(false);
     public bool HasBom { get; private set; }
     public string Newline { get; private set; } = "\r\n";
     public List<string> Lines { get; private set; } = new();
-    public bool EndsWithNewline { get; private set; }
+    /// <summary>文件尾部的换行数（保真尾随空行）；EndsWithNewline 为派生兼容属性。</summary>
+    public int TrailingNewlines { get; private set; }
+    public bool EndsWithNewline => TrailingNewlines > 0;
 
     private ConfigDocument(ConfigFormat format) => Format = format;
 
@@ -41,15 +43,26 @@ public sealed class ConfigDocument
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) { enc = Encoding.Unicode; bom = true; skip = 2; }
         else if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) { enc = Encoding.BigEndianUnicode; bom = true; skip = 2; }
         else if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) { enc = new UTF8Encoding(false); bom = true; skip = 3; }
-        else { enc = new UTF8Encoding(false); bom = false; }
+        else
+        {
+            bom = false;
+            try
+            {
+                // 严格 UTF-8 解码成功才用 UTF-8：GBK/ANSI 等旧编码文件用 Latin-1 做字节无损映射，
+                // 保存时注释/值中的字节原样写回，而不是被替换字符吞掉（托管键均为 ASCII，不受影响）。
+                _ = new UTF8Encoding(false, true).GetString(bytes);
+                enc = new UTF8Encoding(false);
+            }
+            catch (DecoderFallbackException) { enc = Encoding.Latin1; }
+        }
         doc.Encoding = enc;
         doc.HasBom = bom;
 
         var text = enc.GetString(bytes, skip, bytes.Length - skip);
         if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
-        doc.Newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        doc.Newline = DetectNewline(text);
         var normalized = text.Replace("\r\n", "\n").Replace("\r", "\n");
-        doc.EndsWithNewline = normalized.EndsWith("\n", StringComparison.Ordinal);
+        doc.TrailingNewlines = CountTrailingNewlines(normalized);
         doc.Lines = normalized.Length == 0
             ? new List<string>()
             : new List<string>(normalized.TrimEnd('\n').Split('\n'));
@@ -67,17 +80,32 @@ public sealed class ConfigDocument
             Newline = newline ?? "\n",
         };
         var normalized = text.Replace("\r\n", "\n").Replace("\r", "\n");
-        doc.EndsWithNewline = normalized.EndsWith("\n", StringComparison.Ordinal);
+        doc.TrailingNewlines = CountTrailingNewlines(normalized);
         doc.Lines = normalized.Length == 0
             ? new List<string>()
             : new List<string>(normalized.TrimEnd('\n').Split('\n'));
         return doc;
     }
 
+    /// <summary>首个换行决定全文件换行风格（混排时归一到首个风格），无换行默认 CRLF。</summary>
+    private static string DetectNewline(string text)
+    {
+        var idx = text.IndexOf('\n');
+        return idx > 0 && text[idx - 1] == '\r' ? "\r\n" : idx >= 0 ? "\n" : "\r\n";
+    }
+
+    private static int CountTrailingNewlines(string normalized)
+    {
+        var count = 0;
+        for (var i = normalized.Length - 1; i >= 0 && normalized[i] == '\n'; i--) count++;
+        return count;
+    }
+
     public byte[] ToBytes()
     {
         var text = string.Join(Newline, Lines);
-        if (EndsWithNewline && Lines.Count > 0) text += Newline;
+        if (TrailingNewlines > 0 && Lines.Count > 0)
+            text += string.Concat(Enumerable.Repeat(Newline, TrailingNewlines));
         var body = Encoding.GetBytes(text);
         // JVM options 解析器不接受 UTF-8 BOM（ES 会报 "improperly formatted JVM option"），
         // 该格式保存时始终去除 BOM；其余格式按原文件保留 BOM 状态。
@@ -127,12 +155,14 @@ public sealed class ConfigDocument
                     var vs = eq + 1;
                     while (vs < line.Length && (line[vs] == ' ' || line[vs] == '\t')) vs++;
                     // 值允许包含空格（例如 basedir=C:/My Projects/mysql）；
-                    // 只有空白后的 # / ; 才视为行内注释。
+                    // 只有空白后的 # / ; 才视为行内注释，且引号包裹的值内部不算注释（如 "C:/root #1/mysql"）。
                     var ve = vs;
+                    var inQuotes = false;
                     while (ve < line.Length)
                     {
-                        if ((line[ve] == '#' || line[ve] == ';') &&
-                            (ve == vs || line[ve - 1] == ' ' || line[ve - 1] == '\t'))
+                        if (line[ve] == '"') inQuotes = !inQuotes;
+                        else if (!inQuotes && (line[ve] == '#' || line[ve] == ';') &&
+                                 (ve == vs || line[ve - 1] == ' ' || line[ve - 1] == '\t'))
                             break;
                         ve++;
                     }
@@ -159,9 +189,14 @@ public sealed class ConfigDocument
                     while (vs < line.Length && line[vs] == ' ') vs++;
                     var ve = line.Length;
                     while (ve > vs && char.IsWhiteSpace(line[ve - 1])) ve--;
-                    // 去掉行内注释（空格 + #）
+                    // 去掉行内注释（空格 + #）；双引号内的 # 不算注释。
                     var hash = -1;
-                    for (var c = vs; c < ve; c++) if (line[c] == '#' && (c == vs || line[c - 1] == ' ')) { hash = c; break; }
+                    var yamlInQuotes = false;
+                    for (var c = vs; c < ve; c++)
+                    {
+                        if (line[c] == '"') yamlInQuotes = !yamlInQuotes;
+                        else if (!yamlInQuotes && line[c] == '#' && (c == vs || line[c - 1] == ' ')) { hash = c; break; }
+                    }
                     if (hash >= 0) { ve = hash; while (ve > vs && line[ve - 1] == ' ') ve--; }
                     result.Add(new Entry(i, key, vs, ve - vs, section));
                     break;
@@ -210,10 +245,23 @@ public sealed class ConfigDocument
         return (key, start, i - start, j, k - j);
     }
 
+    /// <summary>
+    /// 键名比较按格式语义：MySQL INI 官方允许 -/_ 互换且不区分大小写；Redis 指令不区分大小写；
+    /// RabbitMQ conf / YAML 键大小写敏感，错写大小写不应被当成托管键。
+    /// </summary>
+    private bool KeyEquals(string entryKey, string key) => Format switch
+    {
+        ConfigFormat.Ini => string.Equals(NormalizeIniKey(entryKey), NormalizeIniKey(key), StringComparison.OrdinalIgnoreCase),
+        ConfigFormat.Redis => string.Equals(entryKey, key, StringComparison.OrdinalIgnoreCase),
+        _ => string.Equals(entryKey, key, StringComparison.Ordinal),
+    };
+
+    private static string NormalizeIniKey(string key) => key.Replace('-', '_');
+
     private List<Entry> Find(string key, string? section)
     {
         return ScanEntries()
-            .Where(e => string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase)
+            .Where(e => KeyEquals(e.Key, key)
                         && (section is null || string.Equals(e.Section, section, StringComparison.OrdinalIgnoreCase)))
             .ToList();
     }
@@ -221,8 +269,9 @@ public sealed class ConfigDocument
     /// <summary>读取第一个匹配键的原始值（保留引号等原样）。</summary>
     public bool TryGetValue(string key, out string value, string? section = null)
     {
-        var hit = Find(key, section).FirstOrDefault();
-        if (hit.LineIndex == 0 && Find(key, section).Count == 0) { value = ""; return false; }
+        var hits = Find(key, section);
+        if (hits.Count == 0) { value = ""; return false; }
+        var hit = hits[0];
         var line = Lines[hit.LineIndex];
         value = hit.ValueLength >= 0 && hit.ValueStart + hit.ValueLength <= line.Length
             ? line.Substring(hit.ValueStart, hit.ValueLength)
@@ -244,6 +293,12 @@ public sealed class ConfigDocument
     {
         var hits = Find(key, section);
         return hits.Count == 0 ? -1 : hits[0].LineIndex;
+    }
+
+    /// <summary>全部匹配行的行号（与 GetAllValues 顺序对应），供搬家计划逐处比对。</summary>
+    public List<int> FindLineIndexes(string key, string? section = null)
+    {
+        return Find(key, section).Select(e => e.LineIndex).ToList();
     }
 
     /// <summary>
@@ -305,7 +360,7 @@ public sealed class ConfigDocument
                 if (!Lines.Contains(header)) Lines.Add(header);
                 Lines.Add($"{key}={encodedValue}");
             }
-            EndsWithNewline = true;
+            if (TrailingNewlines == 0) TrailingNewlines = 1;
             return;
         }
 
@@ -319,6 +374,6 @@ public sealed class ConfigDocument
             ConfigFormat.Heap => $"{key}{encodedValue}",
             _ => $"{key}={encodedValue}",
         });
-        EndsWithNewline = true;
+        if (TrailingNewlines == 0) TrailingNewlines = 1;
     }
 }

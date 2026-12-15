@@ -48,33 +48,56 @@ public sealed class Catalog
     public void Validate()
     {
         if (Schema != 1) throw new InvalidOperationException($"catalog.json schema={Schema} 不支持（期望 1）");
-        if (Components.Count == 0) throw new InvalidOperationException("catalog.json 中没有组件条目");
+        if (Components is null || Components.Count == 0) throw new InvalidOperationException("catalog.json 中没有组件条目");
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var c in Components)
         {
+            if (c is null) throw new InvalidOperationException("catalog 条目存在空值");
             if (string.IsNullOrWhiteSpace(c.Id)) throw new InvalidOperationException("catalog 条目缺少 id");
+            // id 会拼进暂存目录名与跨进程门名，只允许小写字母开头的 slug。
+            if (!System.Text.RegularExpressions.Regex.IsMatch(c.Id, "^[a-z][a-z0-9-]*$"))
+                throw new InvalidOperationException($"catalog 条目 id 不合法（仅允许 ^[a-z][a-z0-9-]*$）：{c.Id}");
             if (!ids.Add(c.Id)) throw new InvalidOperationException($"catalog 中 id 重复：{c.Id}");
             if (string.IsNullOrWhiteSpace(c.Version)) throw new InvalidOperationException($"catalog {c.Id} 缺少 version");
-            if (c.Urls.Length == 0) throw new InvalidOperationException($"catalog {c.Id} 缺少 url");
+            if (c.Urls is null || c.Urls.Length == 0) throw new InvalidOperationException($"catalog {c.Id} 缺少 url");
             foreach (var url in c.Urls)
             {
-                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https")
+                if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https")
                     throw new InvalidOperationException($"catalog {c.Id} 的源不是 HTTPS：{url}");
             }
-            if (c.Sha256.Length != 64 || !c.Sha256.All(ch => Uri.IsHexDigit(ch)))
+            // FileName 必须是非空的纯文件名（URL 以 / 结尾会得到空名，下载路径会退化成目录本身）。
+            var fileName = c.FileName;
+            if (string.IsNullOrWhiteSpace(fileName) || fileName is "." or ".." ||
+                !string.Equals(fileName, Path.GetFileName(fileName), StringComparison.Ordinal) ||
+                fileName.Contains('/') || fileName.Contains('\\'))
+                throw new InvalidOperationException($"catalog {c.Id} 的下载源文件名无效（URL 末尾须为具体 zip 文件名）：{c.Urls[0]}");
+            if (string.IsNullOrWhiteSpace(c.Sha256) || c.Sha256.Length != 64 || !c.Sha256.All(ch => Uri.IsHexDigit(ch)))
                 throw new InvalidOperationException($"catalog {c.Id} 的 sha256 不合法（应为 64 位十六进制）");
+            if (c.SizeBytes < 0 || c.UnpackedBytes < 0)
+                throw new InvalidOperationException($"catalog {c.Id} 的 sizeBytes/unpackedBytes 不能为负数");
             if (string.IsNullOrWhiteSpace(c.ExpectedExeRel))
                 throw new InvalidOperationException($"catalog {c.Id} 缺少 expectedExe");
+            var exeRel = c.ExpectedExeRel.Replace('\\', '/');
+            var exeSegments = exeRel.Split('/');
+            if (exeRel.StartsWith('/') || exeRel.Length >= 2 && exeRel[1] == ':' ||
+                exeSegments.Any(s => s is "" or "." or ".."))
+                throw new InvalidOperationException($"catalog {c.Id} 的 expectedExe 必须是无穿越的相对路径：{c.ExpectedExeRel}");
+            if (c.PostInstallActions is null)
+                throw new InvalidOperationException($"catalog {c.Id} 的 postInstallActions 不能为 null");
             foreach (var action in c.PostInstallActions)
             {
-                if (!AllowedActions.Contains(action, StringComparer.Ordinal))
+                if (action is null || !AllowedActions.Contains(action, StringComparer.Ordinal))
                     throw new InvalidOperationException($"catalog {c.Id} 包含未知安装动作：{action}（仅允许 {string.Join(",", AllowedActions)}）");
             }
         }
         foreach (var c in Components)
         {
+            if (c.Dependencies is null)
+                throw new InvalidOperationException($"catalog {c.Id} 的 dependencies 不能为 null");
             foreach (var dep in c.Dependencies)
             {
+                if (string.Equals(dep, c.Id, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"catalog {c.Id} 不能依赖自身");
                 if (!ids.Contains(dep))
                     throw new InvalidOperationException($"catalog {c.Id} 依赖了不存在的组件：{dep}");
             }

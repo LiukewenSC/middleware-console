@@ -42,12 +42,16 @@ public sealed class RootManager
                 if (!File.Exists(configPath)) continue;
                 var doc = _config.GetDocument(pk.FileRel, pk.Format);
                 if (doc is null) continue;
-                var raw = _config.GetPathValue(pk);
-                if (raw is null) continue;
                 var expected = pk.Expected(_root);
-                if (string.Equals(Norm(raw), Norm(expected), StringComparison.OrdinalIgnoreCase)) continue;
-                plan.Add(new PathRepairEntry(svc.Id, pk.FileRel,
-                    doc.FindLineIndex(pk.ConfigKey, pk.Section), pk.ConfigKey, raw, expected, pk));
+                // 重复路径行须逐处比对：只看首行会漏掉后行指向旧根的情况（后行生效）。
+                var raws = doc.GetAllValues(pk.ConfigKey, pk.Section);
+                var lineIndexes = doc.FindLineIndexes(pk.ConfigKey, pk.Section);
+                for (var i = 0; i < raws.Count; i++)
+                {
+                    if (string.Equals(Norm(raws[i]), Norm(expected), StringComparison.OrdinalIgnoreCase)) continue;
+                    plan.Add(new PathRepairEntry(svc.Id, pk.FileRel,
+                        i < lineIndexes.Count ? lineIndexes[i] : -1, pk.ConfigKey, raws[i], expected, pk));
+                }
             }
         }
         return plan;
@@ -63,6 +67,9 @@ public sealed class RootManager
 
         foreach (var entry in plan)
         {
+            // 逐项复查：修复耗时期间若有人手动拉起组件，运行中改 datadir/path.data 有数据风险。
+            if (anyComponentRunning())
+                throw new InvalidOperationException("修复期间检测到组件开始运行，已中止后续路径修复（已改的项可重跑修复继续）");
             _config.SetPathValue(entry.Def, entry.NewValue);
             _log.Info($"搬家修复：{entry.FileRel} 的 {entry.ConfigKey} 已更新为 {entry.NewValue}");
         }
@@ -88,8 +95,12 @@ public sealed class RootManager
         foreach (var env in new[] { "ProgramFiles", "ProgramFiles(x86)" })
         {
             var pf = Environment.GetEnvironmentVariable(env);
-            if (!string.IsNullOrWhiteSpace(pf) && RootContext.Normalize(root)
-                    .StartsWith(RootContext.Normalize(pf), StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(pf)) continue;
+            var normalizedRoot = RootContext.Normalize(root);
+            var normalizedPf = RootContext.Normalize(pf);
+            // 目录边界比较：“C:\Program Files2” 不是系统目录的孩子。
+            if (normalizedRoot.Equals(normalizedPf, StringComparison.OrdinalIgnoreCase) ||
+                normalizedRoot.StartsWith(normalizedPf + "\\", StringComparison.OrdinalIgnoreCase))
                 errors.Add("根目录位于系统目录下，普通用户不可写，请换到可写目录（不要放 Program Files）");
         }
 
@@ -98,13 +109,17 @@ public sealed class RootManager
         else if (root.Length > 120)
             warnings.Add($"根路径较长（{root.Length} 字符），部分组件（尤其 Elasticsearch）可能受路径长度限制");
 
+        var probe = Path.Combine(root, $".root-write-test-{Guid.NewGuid():N}");
         try
         {
-            var probe = Path.Combine(root, ".root-write-test");
             File.WriteAllText(probe, "ok");
             File.Delete(probe);
         }
-        catch { errors.Add("根目录不可写，请换到普通用户可写的目录"); }
+        catch
+        {
+            errors.Add("根目录不可写，请换到普通用户可写的目录");
+            try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+        }
 
         return new PathConstraints(errors, warnings);
     }

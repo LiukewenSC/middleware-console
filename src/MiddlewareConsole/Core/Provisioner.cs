@@ -42,9 +42,10 @@ public static class Downloader
     {
         Timeout = Timeout.InfiniteTimeSpan,
     };
-    private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
+    /// <summary>停滞/响应头超时（测试可注入短值）。</summary>
+    internal static TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
 
-    private static HttpClient ClientFor(string url) =>
+    internal static HttpClient ClientFor(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsLoopback ? DirectHttp : Http;
 
     public static async Task DownloadAsync(
@@ -72,7 +73,21 @@ public static class Downloader
         long existing = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         if (existing > 0) req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(existing, null);
-        using var resp = await ClientFor(url).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        // 只对“等响应头”阶段加超时（正文阶段由每读停滞检测管）：接受连接后不发头会无限挂起。
+        HttpResponseMessage resp;
+        using (var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            headerCts.CancelAfter(StallTimeout);
+            try
+            {
+                resp = await ClientFor(url).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new ProvisionException($"下载源响应超时（{StallTimeout.TotalSeconds:0} 秒内未收到响应头）：{url}");
+            }
+        }
+        using var respScope = resp;
         if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existing > 0 &&
             (expectedSize <= 0 || existing >= expectedSize))
         {
@@ -82,8 +97,17 @@ public static class Downloader
         if (!resp.IsSuccessStatusCode)
             throw new ProvisionException($"下载源返回 {(int)resp.StatusCode}：{url}");
 
-        var append = resp.StatusCode == HttpStatusCode.PartialContent && existing > 0;
-        var total = expectedSize > 0 ? expectedSize : existing + (resp.Content.Headers.ContentLength ?? 0);
+        // 续传必须核对 Content-Range 起点 == 本地已有长度：镜像回错偏移时追加会毁掉 .part 且白白丢进度。
+        var contentRange = resp.Content.Headers.ContentRange;
+        var append = resp.StatusCode == HttpStatusCode.PartialContent && existing > 0 &&
+                     contentRange?.From == existing;
+        long total;
+        if (append && contentRange?.Length is long rangeTotal && rangeTotal > 0)
+            total = rangeTotal;
+        else if (expectedSize > 0)
+            total = expectedSize;
+        else
+            total = (append ? existing : 0) + (resp.Content.Headers.ContentLength ?? 0);
         using var input = await resp.Content.ReadAsStreamAsync(ct);
         using var output = new FileStream(partPath, append ? FileMode.Append : FileMode.Create,
             FileAccess.Write, FileShare.None);
@@ -113,6 +137,12 @@ public static class Downloader
             }
         }
         await output.FlushAsync(ct);
+        if (total > 0 && written != total)
+        {
+            // 干净断流（没读满/Content-Length 不符）：报准确原因并保留 .part 供续传，不删进度。
+            throw new ProvisionException(
+                $"下载不完整（已下载 {HashUtil.FormatBytes(written)}，期望 {HashUtil.FormatBytes(total)}）：{url}，已保留断点续传文件可重试");
+        }
         progress?.Report(100);
     }
 }
@@ -127,54 +157,92 @@ public sealed class Provisioner
     private readonly Catalog _catalog;
     private readonly Supervisor _supervisor;
     private readonly DevLog _log;
+    private readonly Func<bool>? _isReadOnly;
 
-    public Provisioner(RootContext root, Catalog catalog, Supervisor supervisor, DevLog log)
+    public Provisioner(RootContext root, Catalog catalog, Supervisor supervisor, DevLog log,
+        Func<bool>? isReadOnly = null)
     {
         _root = root;
         _catalog = catalog;
         _supervisor = supervisor;
         _log = log;
+        _isReadOnly = isReadOnly;
     }
 
-    public async Task<ProvisionResult> InstallAsync(string id, InstallOptions options,
+    /// <summary>只读门：与 Supervisor 同一回调约定，安装/移除入口（下载与解压之前）统一拦截。</summary>
+    private void ThrowIfReadOnly(string action)
+    {
+        if (_isReadOnly?.Invoke() == true)
+            throw new ProvisionException($"当前为只读模式（路径待修复或状态文件版本过高），不能{action}");
+    }
+
+    public Task<ProvisionResult> InstallAsync(string id, InstallOptions options,
         IProgress<OperationProgress>? progress = null, CancellationToken ct = default)
+    {
+        ThrowIfReadOnly("安装/修复组件");
+        return InstallCoreAsync(id, options, progress, ct,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase), outermost: true);
+    }
+
+    /// <summary>依赖判定：exe 存在且版本探测成功才算已满足（残缺的依赖目录不能冒充已安装）。</summary>
+    private bool DependencyPresent(ComponentDescriptor dep) =>
+        File.Exists(dep.ExePath(_root)) && VersionProbe.Probe(dep, _root) is not null;
+
+    private async Task<ProvisionResult> InstallCoreAsync(string id, InstallOptions options,
+        IProgress<OperationProgress>? progress, CancellationToken ct, HashSet<string> visited, bool outermost)
     {
         var entry = _catalog.Find(id) ?? throw new ProvisionException($"清单中没有组件 {id}");
         var descriptor = Descriptors.ById(id) ?? throw new ProvisionException($"未知组件 {id}");
+        if (!visited.Add(id))
+        {
+            // 传递依赖已处理过（含依赖环回边）：依赖路径只保证存在，返回占位成功由上层继续。
+            return new ProvisionResult(entry.Version, "dependency", Verified: true, NeedsRepair: false, null);
+        }
 
-        if (!CrossProcessGate.TryEnterProvision())
-            throw new ProvisionException("另一个安装/修复/移除操作正在进行，请稍候");
+        var provisionGateHeld = false;
+        var componentGateHeld = false;
         try
         {
-            if (!CrossProcessGate.TryEnterComponent(id))
+            if (outermost)
+            {
+                if (!CrossProcessGate.TryEnterProvision(_root.RootPath))
+                    throw new ProvisionException("另一个安装/修复/移除操作正在进行，请稍候");
+                provisionGateHeld = true;
+            }
+            if (!CrossProcessGate.TryEnterComponent(_root.RootPath, id))
                 throw new ProvisionException($"{descriptor.Name} 正在由另一个启动/停止/安装操作使用，请稍候");
+            componentGateHeld = true;
             try
             {
-                // 依赖先行：依赖失败则整体中止，上层组件不登记（RabbitMQ 依赖 Erlang）。
+                // 依赖先行（含传递依赖，visited 去重）：依赖失败则整体中止，上层组件不登记（RabbitMQ 依赖 Erlang）。
                 foreach (var depId in entry.Dependencies)
                 {
                     var dep = Descriptors.ById(depId)!;
-                    if (!File.Exists(dep.ExePath(_root)))
+                    if (DependencyPresent(dep))
                     {
-                        progress?.Report(new OperationProgress(id, "dependency", $"先安装依赖 {dep.Name}...", -1));
-                        try
+                        visited.Add(depId);
+                        continue;
+                    }
+                    progress?.Report(new OperationProgress(id, "dependency", $"先安装依赖 {dep.Name}...", -1));
+                    try
+                    {
+                        // 本地安装时在同一目录按清单文件名找依赖包（如 rabbitmq 与 erlang 的 zip 放一起）。
+                        string? depLocal = null;
+                        if (options.LocalZipPath is not null)
                         {
-                            // 本地安装时在同一目录按清单文件名找依赖包（如 rabbitmq 与 erlang 的 zip 放一起）。
-                            string? depLocal = null;
-                            if (options.LocalZipPath is not null)
-                            {
-                                var depEntry = _catalog.Find(depId);
-                                var candidate = Path.Combine(Path.GetDirectoryName(options.LocalZipPath)!, depEntry?.FileName ?? "");
-                                if (depEntry is not null && File.Exists(candidate)) depLocal = candidate;
-                            }
-                            await InstallInternalAsync(depId, new InstallOptions(depLocal, Repair: false),
-                                progress, ct, acquireComponentGate: true);
+                            var depEntry = _catalog.Find(depId);
+                            var candidate = Path.Combine(Path.GetDirectoryName(options.LocalZipPath)!, depEntry?.FileName ?? "");
+                            if (depEntry is not null && File.Exists(candidate)) depLocal = candidate;
                         }
-                        catch (OperationCanceledException) { throw; }
-                        catch (ProvisionException ex)
-                        {
-                            throw new ProvisionException($"依赖 {dep.Name} 安装失败，{descriptor.Name} 未安装：{ex.Message}", inner: ex);
-                        }
+                        // 依赖只剩残缺目录（exe 在但探测失败）时走修复路径替换，否则预检会以“已安装”拦住自动重装。
+                        await InstallCoreAsync(depId,
+                            new InstallOptions(depLocal, Repair: File.Exists(dep.ExePath(_root))),
+                            progress, ct, visited, outermost: false);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        throw new ProvisionException($"依赖 {dep.Name} 安装失败，{descriptor.Name} 未安装：{ex.Message}", inner: ex);
                     }
                 }
 
@@ -182,12 +250,12 @@ public sealed class Provisioner
             }
             finally
             {
-                CrossProcessGate.ExitComponent(id);
+                if (componentGateHeld) CrossProcessGate.ExitComponent(_root.RootPath, id);
             }
         }
         finally
         {
-            CrossProcessGate.ExitProvision();
+            if (provisionGateHeld) CrossProcessGate.ExitProvision(_root.RootPath);
         }
     }
 
@@ -199,7 +267,7 @@ public sealed class Provisioner
         var componentGateHeld = false;
         if (acquireComponentGate)
         {
-            if (!CrossProcessGate.TryEnterComponent(id))
+            if (!CrossProcessGate.TryEnterComponent(_root.RootPath, id))
                 throw new ProvisionException($"{descriptor.Name} 正在由另一个启动/停止/安装操作使用，请稍候");
             componentGateHeld = true;
         }
@@ -208,20 +276,27 @@ public sealed class Provisioner
             if (_supervisor.SnapshotOf(id).Runtime == RuntimeState.Running)
                 throw new ProvisionException($"{descriptor.Name} 正在运行，请先停止后再安装/修复");
 
+            SweepStaging(id);
             Report(progress, id, "preflight", "正在预检（磁盘空间、可写性、下载源）...", -1);
-            await PreflightAsync(entry, descriptor, options, ct);
+            var prevalidatedCache = await PreflightAsync(entry, descriptor, options, ct);
 
-            var zipPath = await AcquireZipAsync(entry, options, progress, ct);
+            var zipPath = await AcquireZipAsync(entry, options, progress, ct, prevalidatedCache);
             var source = options.LocalZipPath is not null ? "local" : "download";
 
             Report(progress, id, "extract", "正在解压到暂存目录...", -1);
             var stagingDir = Path.Combine(_root.StagingDir, $"{id}-{Guid.NewGuid():N}");
             string? backupDir = null;
             string? targetDir = null;
+            var movedIn = false;
             try
             {
                 Directory.CreateDirectory(stagingDir);
-                ExtractZipSafely(zipPath, stagingDir, entry.StripTopFolder, ct);
+                var extractCap = entry.EstimatedDiskBytes > 0
+                    ? entry.EstimatedDiskBytes * 2 + 64L * 1024 * 1024
+                    : 0;
+                ExtractZipSafely(zipPath, stagingDir, entry.StripTopFolder, ct,
+                    maxTotalBytes: extractCap, maxEntries: 1_000_000,
+                    onSkipped: skipped => _log.Warn($"安装 {descriptor.Name}：{skipped}"));
                 var innerExe = ExpectedInnerExe(entry);
                 if (!File.Exists(Path.Combine(stagingDir, innerExe)))
                 {
@@ -243,11 +318,13 @@ public sealed class Provisioner
                         Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
                         File.Copy(src, dst, overwrite: true);
                         // 只有 JVM options 不能接受 BOM；外部编辑器（如记事本）可能加上。
-                        if (dst.EndsWith(".options", StringComparison.OrdinalIgnoreCase)) StripUtf8Bom(dst);
+                        if (dst.EndsWith(".options", StringComparison.OrdinalIgnoreCase) && !StripUtf8Bom(dst))
+                            _log.Warn($"修复恢复配置时 BOM 清理失败，ES 可能因此启动失败：{dst}");
                     }
                 }
 
                 Directory.Move(stagingDir, targetDir);
+                movedIn = true;
 
                 // 安装后动作（白名单）。
                 foreach (var action in entry.PostInstallActions)
@@ -276,18 +353,26 @@ public sealed class Provisioner
                             catch (OperationCanceledException) { throw; }
                             catch (Exception ex)
                             {
+                                // 冒烟失败先尽力停掉可能还在跑的实例再登记，避免留下无主运行进程。
+                                try { await _supervisor.StopHeldAsync(id, null, CancellationToken.None); } catch { }
+                                var stillRunning = false;
+                                try { stillRunning = _supervisor.SnapshotOf(id).Runtime == RuntimeState.Running; } catch { }
                                 var result = new ProvisionResult(entry.Version, source, Verified: false, NeedsRepair: true,
-                                    $"已落位但冒烟验证失败：{ex.Message}。日志：{descriptor.MainLogPath(_root)}");
-                                _log.Warn($"安装冒烟失败 {descriptor.Name}：{ex.Message}");
+                                    $"已落位但冒烟验证失败：{ex.Message}。{(stillRunning ? "组件可能仍在运行，请先停止再修复。" : "")}日志：{descriptor.MainLogPath(_root)}");
+                                _log.Warn($"安装冒烟失败 {descriptor.Name}：{ex.Message}（仍在运行={stillRunning}）");
                                 throw new ProvisionException(result.Note!, result, ex);
                             }
                             break;
+                        default:
+                            throw new ProvisionException($"未知安装动作 {action}（组件 {entry.Id}），已中止安装；该清单条目不合规");
                     }
                 }
 
                 if (backupDir is not null && Directory.Exists(backupDir))
                 {
                     TryDeleteDir(backupDir);
+                    if (Directory.Exists(backupDir))
+                        _log.Warn($"旧安装备份清理失败，保留在 {backupDir}（可能被占用，可手动删除）");
                     backupDir = null;
                 }
                 var ok = new ProvisionResult(entry.Version, source, Verified: true, NeedsRepair: false, null);
@@ -319,6 +404,15 @@ public sealed class Provisioner
                     var originalMessage = ex is ProvisionException pe ? pe.Message : ex.Message;
                     throw new ProvisionException($"修复失败，已恢复原安装：{originalMessage}", inner: ex);
                 }
+                // 全新安装已落位后的任何失败（含取消）：登记为 NeedsRepair，避免下轮扫描把
+                // 初始化未完成的残缺安装误接管为 Installed，且预检拦截正常重装。
+                if (movedIn && ex is not ProvisionException { Partial: not null })
+                {
+                    var result = new ProvisionResult(entry.Version, source, Verified: false, NeedsRepair: true,
+                        $"已落位但后续步骤失败：{ex.Message}。可执行修复重试，日志：{descriptor.MainLogPath(_root)}");
+                    _log.Warn($"安装落位后失败 {descriptor.Name}：{ex.Message}（已登记待修复）");
+                    throw new ProvisionException(result.Note!, result, ex);
+                }
                 throw;
             }
             finally
@@ -328,19 +422,12 @@ public sealed class Provisioner
         }
         finally
         {
-            if (componentGateHeld) CrossProcessGate.ExitComponent(id);
+            if (componentGateHeld) CrossProcessGate.ExitComponent(_root.RootPath, id);
         }
     }
 
-    /// <summary>组件的用户配置（相对根目录），修复时需原样保留。</summary>
-    private static string[] ConfigRelPaths(ComponentDescriptor d) => d.Id switch
-    {
-        "mysql" => ["mysql/my.ini"],
-        "redis" => ["redis/db.conf"],
-        "es" => ["elasticsearch/config/elasticsearch.yml", "elasticsearch/config/jvm.options.d/heap.options"],
-        "rabbitmq" => ["rabbitmq/rabbitmq.conf", "rabbitmq/enabled_plugins", "rabbitmq/rabbitmq-env-conf.bat"],
-        _ => [],
-    };
+    /// <summary>组件的用户配置（相对根目录），修复时需原样保留。单一真源是描述符的 ConfigFiles。</summary>
+    private static string[] ConfigRelPaths(ComponentDescriptor d) => d.ConfigFiles;
 
     /// <summary>把根相对路径转成组件目录内的相对路径（去掉首段组件目录名）。</summary>
     private static string InnerRel(ComponentDescriptor d, string rootRel)
@@ -351,15 +438,17 @@ public sealed class Provisioner
             .Replace('/', Path.DirectorySeparatorChar);
     }
 
-    private static void StripUtf8Bom(string path)
+    /// <returns>true 表示已无 BOM（清理成功或本无 BOM）；false 表示读写失败，调用方记警告。</returns>
+    private static bool StripUtf8Bom(string path)
     {
         try
         {
             var bytes = File.ReadAllBytes(path);
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-                File.WriteAllBytes(path, bytes[3..]);
+                AtomicFile.WriteBytes(path, bytes[3..]);
+            return true;
         }
-        catch { /* 规范化失败不阻断安装 */ }
+        catch { return false; }
     }
 
     private static string ExpectedInnerExe(CatalogEntry entry)
@@ -370,8 +459,14 @@ public sealed class Provisioner
     }
 
     private async Task<string> AcquireZipAsync(CatalogEntry entry, InstallOptions options,
-        IProgress<OperationProgress>? progress, CancellationToken ct)
+        IProgress<OperationProgress>? progress, CancellationToken ct, string? prevalidatedCachePath = null)
     {
+        // 预检已验证的缓存包直接复用（安装全程持全局安装门，不会被另一进程改动），省一次全量哈希。
+        if (prevalidatedCachePath is not null && File.Exists(prevalidatedCachePath))
+        {
+            Report(progress, entry.Id, "download", "本地缓存的安装包校验通过，跳过下载", 100);
+            return prevalidatedCachePath;
+        }
         if (options.LocalZipPath is not null)
         {
             var local = options.LocalZipPath;
@@ -414,33 +509,57 @@ public sealed class Provisioner
         return finalPath;
     }
 
-    private async Task PreflightAsync(CatalogEntry entry, ComponentDescriptor descriptor,
+    /// <summary>峰值磁盘需求：解压后大小 +（在线下载时的包大小）+（修复时保留旧目录备份的同等大小）。本地 zip 不复制故不再乘。</summary>
+    internal static long RequiredDiskBytes(CatalogEntry entry, bool online, bool repairWithExistingTarget)
+    {
+        var unpacked = entry.UnpackedBytes > 0 ? entry.UnpackedBytes : entry.EstimatedDiskBytes;
+        var need = unpacked;
+        if (online) need += Math.Max(0, entry.SizeBytes);
+        if (repairWithExistingTarget) need += unpacked;
+        return need;
+    }
+
+    /// <returns>校验通过的缓存包路径（在线且缓存命中时非空），供 AcquireZipAsync 复用跳过重复哈希。</returns>
+    private async Task<string?> PreflightAsync(CatalogEntry entry, ComponentDescriptor descriptor,
         InstallOptions options, CancellationToken ct)
     {
         var problems = new List<string>();
+        string? prevalidatedCache = null;
 
-        // 根目录可写
+        // 根目录可写（随机探测文件名，不截断同名残留文件）
+        var probe = Path.Combine(_root.RootPath, $".preflight-write-test-{Guid.NewGuid():N}");
         try
         {
-            var probe = Path.Combine(_root.RootPath, ".preflight-write-test");
             File.WriteAllText(probe, "ok");
             File.Delete(probe);
         }
-        catch { problems.Add("根目录不可写，请把程序放到普通用户可写的目录（不要放系统目录）"); }
+        catch
+        {
+            problems.Add("根目录不可写，请把程序放到普通用户可写的目录（不要放系统目录）");
+            try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+        }
 
-        // 磁盘空间
+        // 磁盘空间：按真实峰值估算。在线 = 包(下载落盘) + 解压 staging；修复再叠一份旧目录备份。
         try
         {
             var drive = new DriveInfo(Path.GetPathRoot(_root.RootPath)!);
-            var need = Math.Max(entry.EstimatedDiskBytes, options.LocalZipPath is { } lp && File.Exists(lp) ? new FileInfo(lp).Length * 2 : 0);
+            var need = RequiredDiskBytes(entry, online: options.LocalZipPath is null,
+                repairWithExistingTarget: options.Repair && Directory.Exists(descriptor.DirPath(_root)));
             if (drive.AvailableFreeSpace < need)
                 problems.Add($"磁盘空间不足：需要约 {HashUtil.FormatBytes(need)}，可用 {HashUtil.FormatBytes(drive.AvailableFreeSpace)}");
         }
         catch { /* 盘符信息不可用不阻断 */ }
 
-        // 目标已存在且非修复
+        // 目标已存在且非修复：exe 在则已安装；目录在但 exe 不在多半是误删 exe/残留目录，
+        // 若放行到落位 Directory.Move 必然抛裸 IOException 并反复失败，预检直接指出。
         if (!options.Repair && File.Exists(descriptor.ExePath(_root)))
-            problems.Add($"{descriptor.Name} 已安装在 {descriptor.DirPath(_root)}；请先接管现有安装，或选择修复/重装");
+        {
+            problems.Add(VersionProbe.Probe(descriptor, _root) is null
+                ? $"{descriptor.Name} 的程序文件不完整（主程序在但版本探测失败），位于 {descriptor.DirPath(_root)}；请先接管确认，或选择修复/重装"
+                : $"{descriptor.Name} 已安装在 {descriptor.DirPath(_root)}；请先接管现有安装，或选择修复/重装");
+        }
+        else if (!options.Repair && Directory.Exists(descriptor.DirPath(_root)))
+            problems.Add($"{descriptor.Name} 的目录 {descriptor.DirPath(_root)} 已存在但程序不完整（缺少主程序）；请先删除该残留目录后重试，或选择修复/重装");
 
         // 下载源可达（本地包跳过；_downloads 中已有校验通过的缓存包时也无需联网）
         if (options.LocalZipPath is null)
@@ -453,6 +572,7 @@ public sealed class Provisioner
                 {
                     var cachedHash = await Task.Run(() => HashUtil.Sha256File(cached), ct);
                     hasValidCache = string.Equals(cachedHash, entry.Sha256, StringComparison.OrdinalIgnoreCase);
+                    if (hasValidCache) prevalidatedCache = cached;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { /* 缓存不可读则按需重新下载 */ }
@@ -468,8 +588,11 @@ public sealed class Provisioner
                         cts.CancelAfter(TimeSpan.FromSeconds(15));
                         using var req = new HttpRequestMessage(HttpMethod.Get, url);
                         req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
-                        using var resp = await DownloaderHeadAsync(req, cts.Token);
-                        if ((int)resp.StatusCode < 500) { reachable = true; break; }
+                        using var resp = await Downloader.ClientFor(url)
+                            .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                        // 只有 2xx/206/416 算可达：404/403 的镜像预检放行、下载时才爆 generic 错误没有意义。
+                        var code = (int)resp.StatusCode;
+                        if (code is >= 200 and < 300 or 416) { reachable = true; break; }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch { /* 尝试下一个来源 */ }
@@ -480,34 +603,61 @@ public sealed class Provisioner
 
         if (problems.Count > 0)
             throw new ProvisionException("安装预检未通过：" + string.Join("；", problems));
+        return prevalidatedCache;
     }
-
-    private static readonly HttpClient HeadHttp = new();
-    private static async Task<HttpResponseMessage> DownloaderHeadAsync(HttpRequestMessage req, CancellationToken ct)
-        => await HeadHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
 
     /// <summary>安全解压：拒绝绝对路径与 .. 条目（防 zip-slip），按需剥离顶层目录。</summary>
     public static void ExtractZipSafely(string zipPath, string destDir, string? stripTopFolder, CancellationToken ct = default)
+        => ExtractZipSafely(zipPath, destDir, stripTopFolder, ct, maxTotalBytes: 0, maxEntries: 0, onSkipped: null);
+
+    /// <summary>
+    /// 安全解压（带上限）：条目数/总解压字节超限即中止并删除半截文件（防解压炸弹）；
+    /// 不安全条目跳过并回调留痕。流式拷贝使取消在块间生效。
+    /// </summary>
+    public static void ExtractZipSafely(string zipPath, string destDir, string? stripTopFolder, CancellationToken ct,
+        long maxTotalBytes, int maxEntries, Action<string>? onSkipped)
     {
         Directory.CreateDirectory(destDir);
         var destFull = Path.GetFullPath(destDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         using var archive = ZipFile.OpenRead(zipPath);
+        if (maxEntries > 0 && archive.Entries.Count > maxEntries)
+            throw new ProvisionException($"压缩包条目数 {archive.Entries.Count} 超过上限 {maxEntries}，已拒绝解压");
+        long totalWritten = 0;
+        var buffer = new byte[128 * 1024];
         foreach (var entry in archive.Entries)
         {
             ct.ThrowIfCancellationRequested();
             var rel = entry.FullName.Replace('\\', '/');
             if (string.IsNullOrEmpty(rel) || rel.EndsWith('/')) continue;
-            if (rel.StartsWith('/') || rel.Contains(':')) continue; // 绝对路径/盘符条目跳过
+            if (rel.StartsWith('/') || rel.Contains(':')) { onSkipped?.Invoke($"跳过绝对路径条目：{entry.FullName}"); continue; }
             var parts = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
             if (stripTopFolder is not null && parts.Length > 0 &&
                 string.Equals(parts[0], stripTopFolder, StringComparison.OrdinalIgnoreCase))
                 parts = parts[1..];
-            if (parts.Length == 0 || parts.Any(p => p == ".." || p == ".")) continue;
+            if (parts.Length == 0 || parts.Any(p => p == ".." || p == ".")) { onSkipped?.Invoke($"跳过不安全路径条目：{entry.FullName}"); continue; }
             var target = Path.GetFullPath(Path.Combine(destDir, string.Join(Path.DirectorySeparatorChar.ToString(), parts)));
             if (!target.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
                 throw new ProvisionException($"压缩包包含不安全路径条目：{entry.FullName}");
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            entry.ExtractToFile(target, overwrite: true);
+            var overLimit = false;
+            using (var input = entry.Open())
+            using (var output = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                int read;
+                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    totalWritten += read;
+                    if (maxTotalBytes > 0 && totalWritten > maxTotalBytes) { overLimit = true; break; }
+                    output.Write(buffer, 0, read);
+                }
+            }
+            if (overLimit)
+            {
+                try { File.Delete(target); } catch { }
+                throw new ProvisionException(
+                    $"解压总大小超过安全上限 {HashUtil.FormatBytes(maxTotalBytes)}，压缩包异常已中止解压：{entry.FullName}");
+            }
         }
     }
 
@@ -516,12 +666,14 @@ public sealed class Provisioner
         var d = Descriptors.ById("mysql")!;
         var dataDir = d.DataPath(_root);
         Directory.CreateDirectory(dataDir);
-        var existing = Directory.EnumerateFileSystemEntries(dataDir, "*", SearchOption.AllDirectories).Any();
-        if (existing)
+        var marker = Path.Combine(dataDir, ".middleware-console-initialized");
+        if (File.Exists(marker))
         {
-            _log.Info("MySQL 数据目录已非空，跳过初始化");
+            _log.Info("MySQL 初始化完成标记已存在，跳过初始化");
             return;
         }
+        var existing = Directory.EnumerateFileSystemEntries(dataDir, "*", SearchOption.AllDirectories)
+            .Any(p => !string.Equals(Path.GetFileName(p), ".middleware-console-initialized", StringComparison.OrdinalIgnoreCase));
 
         // 端口取自刚生成的配置并校验有效，且启动临时实例前必须空闲。
         var cfg = new ConfigStore(_root);
@@ -538,6 +690,30 @@ public sealed class Provisioner
         var initLog = Path.Combine(_root.ToolLogDir, "mysql-init.log");
         var defaultsFile = Path.Combine(d.DirPath(_root), "my.ini");
         var mysqldExe = d.ExePath(_root);
+        var adminExe = Path.Combine(d.DirPath(_root), "bin", "mysqladmin.exe");
+
+        if (existing)
+        {
+            // 数据非空但没有完成标记：要么是旧安装接管（root/root 已完整），要么是上次初始化中断在设密码前。
+            // 起临时实例分别试两种登录：root/root 可用则认定完整并补标记；空密码可用则续跑 ALTER；
+            // 都不行则明确报错指引，不再静默跳过留下永远修不好的状态。
+            await RunMysqlTempInstanceAsync(d, port, defaultsFile, mysqldExe, adminExe, ct,
+                async (launchedPid, launchStartUtc, readyMode) =>
+                {
+                    if (readyMode == MysqlReadyMode.RootPassword)
+                    {
+                        _log.Info("MySQL 数据目录已非空且 root/root 可登录，认定为已完整初始化，补写完成标记");
+                        MarkMysqlInitialized(marker);
+                        return;
+                    }
+                    EnsureMysqlTempOwner(d, port, launchedPid, launchStartUtc);
+                    await AlterMysqlRootPasswordAsync(d, port, ct);
+                    MarkMysqlInitialized(marker);
+                });
+            Report(progress, "mysql", "initMysql", "MySQL 初始化完成（接管已有数据目录）", 100);
+            return;
+        }
+
         var (initCode, initOut) = await Proc.RunAsync(
             Proc.Hidden(mysqldExe, [$"--defaults-file={defaultsFile}", "--initialize-insecure", "--console"], d.DirPath(_root)),
             180000, ct);
@@ -546,65 +722,119 @@ public sealed class Provisioner
         if (initCode != 0)
             throw new ProvisionException($"MySQL 初始化失败，详见 {initLog}：{initOut[^Math.Min(500, initOut.Length)..]}");
 
-        // 起一次空密码实例 -> 设置 root/root、建 test 库 -> 优雅关闭。
+        // 起一次空密码实例 -> 设置 root/root、建 test 库 -> 优雅关闭（helper 内统一收尾）。
         // 期间必须确认端口属于我们刚启动的临时实例（MySQL Windows 版可能是父/子两个
         // mysqld 进程，监听者可能是子进程），绝不能误发 SQL 到别的 MySQL。
+        await RunMysqlTempInstanceAsync(d, port, defaultsFile, mysqldExe, adminExe, ct,
+            async (launchedPid, launchStartUtc, readyMode) =>
+            {
+                if (readyMode == MysqlReadyMode.RootPassword)
+                {
+                    MarkMysqlInitialized(marker);
+                    return;
+                }
+                EnsureMysqlTempOwner(d, port, launchedPid, launchStartUtc);
+                await AlterMysqlRootPasswordAsync(d, port, ct);
+                MarkMysqlInitialized(marker);
+            });
+        Report(progress, "mysql", "initMysql", "MySQL 初始化完成", 100);
+    }
+
+    private enum MysqlReadyMode { Passwordless, RootPassword }
+
+    private void MarkMysqlInitialized(string marker)
+    {
+        try { File.WriteAllText(marker, DateTimeOffset.Now.ToString("o")); }
+        catch (Exception ex) { _log.Warn($"MySQL 初始化完成标记写入失败（下次可能重复走接管判定）：{ex.Message}"); }
+    }
+
+    private void EnsureMysqlTempOwner(ComponentDescriptor d, int port, int launchedPid, DateTime launchStartUtc)
+    {
+        var owner = TcpTable.PortOwner(port);
+        if (owner is not int ownerPid || !IsMysqlLaunchOwner(d, ownerPid, launchedPid, launchStartUtc))
+            throw new ProvisionException(
+                $"MySQL 初始化中止：端口 {port} 当前归属 PID {owner?.ToString() ?? "未知"}，不是刚启动的临时实例（PID {launchedPid}），已拒绝在其上执行初始化 SQL");
+    }
+
+    private async Task AlterMysqlRootPasswordAsync(ComponentDescriptor d, int port, CancellationToken ct)
+    {
+        var clientExe = Path.Combine(d.DirPath(_root), "bin", "mysql.exe");
+        var (altersCode, alterOut) = await Proc.RunAsync(Proc.Hidden(clientExe,
+            ["-h", "127.0.0.1", "-P", port.ToString(), "-u", "root", "--skip-password", "-e",
+             "ALTER USER 'root'@'localhost' IDENTIFIED BY 'root'; CREATE DATABASE IF NOT EXISTS test CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;"],
+            d.DirPath(_root)), 60000, ct);
+        ct.ThrowIfCancellationRequested();
+        if (altersCode != 0) throw new ProvisionException($"MySQL 设置 root 密码/创建 test 库失败：{alterOut}");
+    }
+
+    /// <summary>
+    /// 起一次临时 mysqld 探活（空密码/root 两种模式都试）→ 执行 body → 优雅关闭并等进程全退。
+    /// 启动器秒退且无自有进程时快速失败（数据目录疑似损坏），不必等满 60 秒。
+    /// </summary>
+    private async Task RunMysqlTempInstanceAsync(
+        ComponentDescriptor d,
+        int port,
+        string defaultsFile,
+        string mysqldExe,
+        string adminExe,
+        CancellationToken ct,
+        Func<int, DateTime, MysqlReadyMode, Task> body)
+    {
         int? launchedPid = null;
         try
         {
             var launchStartUtc = DateTime.UtcNow;
             launchedPid = Proc.StartDetached(mysqldExe, [$"--defaults-file={defaultsFile}"], d.DirPath(_root));
-            var adminExe = Path.Combine(d.DirPath(_root), "bin", "mysqladmin.exe");
+
+            async Task<int?> PingAsync(bool withPassword)
+            {
+                var args = withPassword
+                    ? new[] { "--protocol=tcp", "-h", "127.0.0.1", "-P", port.ToString(), "-u", "root", "-proot", "ping" }
+                    : new[] { "--protocol=tcp", "-h", "127.0.0.1", "-P", port.ToString(), "-u", "root", "ping" };
+                var (code, _) = await Proc.RunAsync(Proc.Hidden(adminExe, args), 10000, ct);
+                return code;
+            }
+
             var deadline = DateTime.UtcNow.AddSeconds(60);
-            var ready = false;
+            MysqlReadyMode? ready = null;
+            DateTime? deadSince = null;
             while (DateTime.UtcNow < deadline)
             {
                 ct.ThrowIfCancellationRequested();
-                var (code, _) = await Proc.RunAsync(Proc.Hidden(adminExe,
-                    ["--protocol=tcp", "-h", "127.0.0.1", "-P", port.ToString(), "-u", "root", "ping"]), 10000, ct);
+                if (await PingAsync(withPassword: false) == 0) { ready = MysqlReadyMode.Passwordless; break; }
                 ct.ThrowIfCancellationRequested();
-                if (code == 0)
+                if (await PingAsync(withPassword: true) == 0) { ready = MysqlReadyMode.RootPassword; break; }
+                ct.ThrowIfCancellationRequested();
+                if (!IsProcessAlive(launchedPid.Value) && FindOwnedMysqlPids(d).Count == 0)
                 {
-                    var owner = TcpTable.PortOwner(port);
-                    if (owner is not int ownerPid ||
-                        !IsMysqlLaunchOwner(d, ownerPid, launchedPid.Value, launchStartUtc))
+                    deadSince ??= DateTime.UtcNow;
+                    if (DateTime.UtcNow - deadSince.Value > TimeSpan.FromSeconds(3))
                         throw new ProvisionException(
-                            $"MySQL 初始化中止：端口 {port} 当前归属 PID {owner?.ToString() ?? "未知"}，不是刚启动的临时实例（PID {launchedPid}）");
-                    ready = true;
-                    break;
+                            $"MySQL 初始化临时实例启动后立即退出且无法登录（端口 {port} 无响应）。数据目录可能已损坏或初始化中断，请查看日志 {d.MainLogPath(_root)}；如确认数据可弃，删除 data\\mysql 目录内容后重试");
                 }
+                else deadSince = null;
                 await Task.Delay(1000, ct);
             }
-            if (!ready) throw new ProvisionException("MySQL 初始化后实例未就绪，请查看日志：" + d.MainLogPath(_root));
+            if (ready is null)
+                throw new ProvisionException("MySQL 初始化后实例未就绪，请查看日志：" + d.MainLogPath(_root));
 
-            var initPid = TcpTable.PortOwner(port);
-            if (initPid is not int ownedPid ||
-                !IsMysqlLaunchOwner(d, ownedPid, launchedPid.Value, launchStartUtc))
-                throw new ProvisionException($"MySQL 初始化中止：端口 {port} 不是由临时实例（PID {launchedPid}）监听");
+            EnsureMysqlTempOwner(d, port, launchedPid.Value, launchStartUtc);
+            await body(launchedPid.Value, launchStartUtc, ready.Value);
 
-            await Task.Delay(1000, ct);
-            var clientExe = Path.Combine(d.DirPath(_root), "bin", "mysql.exe");
-            var (altersCode, alterOut) = await Proc.RunAsync(Proc.Hidden(clientExe,
-                ["-h", "127.0.0.1", "-P", port.ToString(), "-u", "root", "--skip-password", "-e",
-                 "ALTER USER 'root'@'localhost' IDENTIFIED BY 'root'; CREATE DATABASE IF NOT EXISTS test CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;"],
-                d.DirPath(_root)), 60000, ct);
-            ct.ThrowIfCancellationRequested();
-            if (altersCode != 0) throw new ProvisionException($"MySQL 设置 root 密码/创建 test 库失败：{alterOut}");
-
+            // 优雅关闭（此时密码已是 root/root 两种路径都成立）并等端口与进程彻底释放，
+            // 避免后续冒烟启动的新实例拿不到 ibdata1 写权限。
             await Proc.RunAsync(Proc.Hidden(adminExe,
                 ["--protocol=tcp", "-h", "127.0.0.1", "-P", port.ToString(), "-u", "root", "-proot", "shutdown"]), 30000, ct);
             ct.ThrowIfCancellationRequested();
             var stopDeadline = DateTime.UtcNow.AddSeconds(30);
             while (DateTime.UtcNow < stopDeadline && TcpTable.PortOwner(port) is not null)
                 await Task.Delay(500, ct);
-            // 等初始化实例（父/子进程）彻底退出，避免冒烟启动的新实例拿不到 ibdata1 的写权限。
             var exitDeadline = DateTime.UtcNow.AddSeconds(20);
             while (DateTime.UtcNow < exitDeadline &&
                    (IsProcessAlive(launchedPid.Value) || FindOwnedMysqlPids(d).Count > 0))
                 await Task.Delay(300, ct);
             if (IsProcessAlive(launchedPid.Value) || FindOwnedMysqlPids(d).Count > 0)
                 throw new ProvisionException("MySQL 初始化实例未能在关闭后退出，已取消后续启动");
-            Report(progress, "mysql", "initMysql", "MySQL 初始化完成", 100);
         }
         finally
         {
@@ -612,6 +842,7 @@ public sealed class Provisioner
                 await EnsureMysqlInitStoppedAsync(d, pid);
         }
     }
+
 
     private bool IsMysqlLaunchOwner(ComponentDescriptor d, int ownerPid, int launchedPid, DateTime launchStartUtc)
     {
@@ -628,46 +859,12 @@ public sealed class Provisioner
         catch { return false; }
     }
 
-    private List<int> FindOwnedMysqlPids(ComponentDescriptor d)
-    {
-        var result = new List<int>();
-        foreach (var name in d.ProcessNames.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            foreach (var p in Process.GetProcessesByName(name))
-            {
-                try
-                {
-                    var path = p.MainModule?.FileName;
-                    if (string.IsNullOrEmpty(path)) continue;
-                    if (Supervisor.IsOurProcess(d, _root, path, p.ProcessName, false))
-                        result.Add(p.Id);
-                }
-                catch { }
-                finally { p.Dispose(); }
-            }
-        }
-        return result;
-    }
+    // 进程工具统一走 Proc（单一真源），这里保留薄封装以免调用点改动面过大。
+    private List<int> FindOwnedMysqlPids(ComponentDescriptor d) => Proc.FindOwnedPids(d, _root);
 
-    private static string? ProcessPathOf(int pid)
-    {
-        try
-        {
-            using var p = Process.GetProcessById(pid);
-            return p.MainModule?.FileName;
-        }
-        catch { return null; }
-    }
+    private static string? ProcessPathOf(int pid) => Proc.PathOf(pid);
 
-    private static bool IsProcessAlive(int pid)
-    {
-        try
-        {
-            using var p = Process.GetProcessById(pid);
-            return !p.HasExited;
-        }
-        catch { return false; }
-    }
+    private static bool IsProcessAlive(int pid) => Proc.IsAlive(pid);
 
     private async Task EnsureMysqlInitStoppedAsync(ComponentDescriptor d, int pid)
     {
@@ -701,12 +898,20 @@ public sealed class Provisioner
 
     public async Task RemoveAsync(string id, bool deleteData, bool deleteLogs, CancellationToken ct = default)
     {
+        ThrowIfReadOnly("移除组件");
         var d = Descriptors.ById(id) ?? throw new ArgumentException($"未知组件 {id}");
-        if (!CrossProcessGate.TryEnterProvision())
+        // Erlang 是 RabbitMQ 的运行时依赖：RabbitMQ 还在时单独移除会把它弄坏且当场看不出来。
+        if (id == "erlang")
+        {
+            var rabbit = Descriptors.ById("rabbitmq")!;
+            if (File.Exists(rabbit.ExePath(_root)))
+                throw new ProvisionException("RabbitMQ 仍在使用此 Erlang 运行时，请先移除 RabbitMQ，再移除 Erlang");
+        }
+        if (!CrossProcessGate.TryEnterProvision(_root.RootPath))
             throw new ProvisionException("另一个安装/修复/移除操作正在进行，请稍候");
         try
         {
-            if (!CrossProcessGate.TryEnterComponent(id))
+            if (!CrossProcessGate.TryEnterComponent(_root.RootPath, id))
                 throw new ProvisionException($"{d.Name} 正在由另一个启动/停止/安装操作使用，请稍候");
             try
             {
@@ -716,7 +921,15 @@ public sealed class Provisioner
                 ct.ThrowIfCancellationRequested();
 
                 var dir = d.DirPath(_root);
-                if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+                if (Directory.Exists(dir))
+                {
+                    try { Directory.Delete(dir, recursive: true); }
+                    catch (IOException ex)
+                    {
+                        throw new ProvisionException(
+                            $"删除程序目录失败（可能有进程仍在引用，如 Erlang 的 epmd 守护进程）：{ex.Message}", inner: ex);
+                    }
+                }
                 // Erlang 的 DataRel 与 RabbitMQ 共用，单独移除 Erlang 时不删 RabbitMQ 数据。
                 if (deleteData && id != "erlang" && Directory.Exists(d.DataPath(_root)))
                     Directory.Delete(d.DataPath(_root), recursive: true);
@@ -729,17 +942,42 @@ public sealed class Provisioner
                     }
                     else if (File.Exists(d.MainLogPath(_root))) File.Delete(d.MainLogPath(_root));
                 }
-                _log.Info($"已移除 {d.Name}（deleteData={deleteData}, deleteLogs={deleteLogs}）");
+                _log.Info(id == "erlang" && deleteData
+                    ? $"已移除 {d.Name}（deleteData 忽略：Erlang 与 RabbitMQ 共用数据目录，未删）"
+                    : $"已移除 {d.Name}（deleteData={deleteData}, deleteLogs={deleteLogs}）");
             }
             finally
             {
-                CrossProcessGate.ExitComponent(id);
+                CrossProcessGate.ExitComponent(_root.RootPath, id);
             }
         }
         finally
         {
-            CrossProcessGate.ExitProvision();
+            CrossProcessGate.ExitProvision(_root.RootPath);
         }
+    }
+
+    /// <summary>
+    /// 清扫该组件的残留暂存/备份目录：能走到这里说明安装门已持有，任何 {id}-* 目录都属于已死的操作。
+    /// 被占用的清不掉时记警告留痕，不再静默累积（单次可达 GB 级）。
+    /// </summary>
+    private void SweepStaging(string id)
+    {
+        try
+        {
+            if (!Directory.Exists(_root.StagingDir)) return;
+            foreach (var entryDir in Directory.EnumerateDirectories(_root.StagingDir))
+            {
+                var name = Path.GetFileName(entryDir);
+                if (!name.StartsWith(id + "-", StringComparison.OrdinalIgnoreCase)) continue;
+                TryDeleteDir(entryDir);
+                if (Directory.Exists(entryDir))
+                    _log.Warn($"残留暂存目录清理失败（可能被占用）：{entryDir}");
+                else
+                    _log.Info($"已清理残留暂存目录：{entryDir}");
+            }
+        }
+        catch (Exception ex) { _log.Warn($"清扫暂存目录失败：{ex.Message}"); }
     }
 
     private static void Report(IProgress<OperationProgress>? progress, string id, string stage, string message, double percent)

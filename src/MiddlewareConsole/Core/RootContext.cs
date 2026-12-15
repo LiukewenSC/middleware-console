@@ -12,7 +12,11 @@ public sealed class RootContext
 
     public RootContext(string rootPath)
     {
-        RootPath = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var full = Path.GetFullPath(rootPath);
+        var trimmed = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        // 盘根（如 C:\）不能削成相对路径 "C:"，否则 Combine 会得到相对当前目录的路径。
+        var pathRoot = Path.GetPathRoot(full) ?? "";
+        RootPath = trimmed.Length < pathRoot.Length ? full : trimmed;
     }
 
     /// <summary>当前进程 exe 所在目录作为根。</summary>
@@ -57,7 +61,9 @@ public sealed class RootContext
         if (string.IsNullOrWhiteSpace(path)) return path ?? "";
         var full = path.Replace('/', '\\');
         try { full = Path.GetFullPath(full); } catch { /* 保持原样比较 */ }
-        return full.TrimEnd('\\');
+        var trimmed = full.TrimEnd('\\');
+        var pathRoot = Path.GetPathRoot(full) ?? "";
+        return trimmed.Length < pathRoot.Length ? full : trimmed;
     }
 
     public static bool SamePath(string? a, string? b)
@@ -71,8 +77,9 @@ public sealed class RootContext
         if (string.IsNullOrWhiteSpace(path)) return false;
         var p = Normalize(path);
         var r = Normalize(RootPath);
+        var prefix = r.EndsWith('\\') ? r : r + "\\";
         return p.Equals(r, StringComparison.OrdinalIgnoreCase) ||
-               p.StartsWith(r + "\\", StringComparison.OrdinalIgnoreCase);
+               p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -96,7 +103,12 @@ public static class AtomicFile
         var tmp = Path.Combine(dir ?? ".", $".{Path.GetFileName(path)}.tmp-{Guid.NewGuid():N}");
         try
         {
-            File.WriteAllBytes(tmp, bytes);
+            // Flush(true) 刷盘后再替换，避免断电/系统崩溃时只有页缓存里的新内容、磁盘上是空洞文件。
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(true);
+            }
             if (File.Exists(path))
                 File.Replace(tmp, path, null);
             else

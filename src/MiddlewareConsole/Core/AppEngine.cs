@@ -28,8 +28,21 @@ public sealed class AppEngine
 
     private readonly Dictionary<string, (InstallState State, string? Version)> _installInfo =
         new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>版本探测缓存：按 exe 签名（长度+修改时间）键控，签名不变不重复跑同步探测（最多 10 秒阻塞）。</summary>
+    private readonly Dictionary<string, (string Signature, string? Version)> _probeCache =
+        new(StringComparer.OrdinalIgnoreCase);
     private string _installSignature = "";
     private string _stateFileSignature = "";
+
+    private string? ProbeCached(ComponentDescriptor d)
+    {
+        var signature = FileSignature(d.ExePath(Root));
+        if (_probeCache.TryGetValue(d.Id, out var cached) && cached.Signature == signature)
+            return cached.Version;
+        var version = VersionProbe.Probe(d, Root);
+        _probeCache[d.Id] = (signature, version);
+        return version;
+    }
 
     public AppEngine(RootContext root)
     {
@@ -51,7 +64,9 @@ public sealed class AppEngine
         RootManager = new RootManager(root, Config, Log);
         Supervisor = new Supervisor(root, Config, Log, () => ReadOnly, d => GetInstallInfo(d),
             RefreshInstallStateIfChanged);
-        Provisioner = new Provisioner(root, Catalog, Supervisor, Log);
+        // 搬家场景：旧根下还在跑的自有进程要能被识别/停止，否则陷入“要修复必须先停、停又停不掉”的死锁。
+        Supervisor.LegacyRootPath = RootMoved ? State.RootPath : null;
+        Provisioner = new Provisioner(root, Catalog, Supervisor, Log, () => ReadOnly);
 
         ScanAdoption();
         RefreshPathPlan();
@@ -74,7 +89,7 @@ public sealed class AppEngine
             var registered = State.Components.TryGetValue(d.Id, out var reg);
             if (exeExists)
             {
-                var version = VersionProbe.Probe(d, Root) ?? reg?.Version;
+                var version = ProbeCached(d) ?? reg?.Version;
                 InstallState state;
                 if (registered && reg!.NeedsRepair) state = InstallState.NeedsRepair;
                 else if (version is null) state = InstallState.VersionUnknown;
@@ -114,7 +129,7 @@ public sealed class AppEngine
         if (_installInfo.TryGetValue(d.Id, out var info)) return info;
         var exists = File.Exists(d.ExePath(Root));
         return (exists ? InstallState.Installed : InstallState.NotInstalled,
-            exists ? VersionProbe.Probe(d, Root) : null);
+            exists ? ProbeCached(d) : null);
     }
 
     public void RefreshPathPlan()
@@ -173,9 +188,13 @@ public sealed class AppEngine
         if (!string.Equals(stateSig, _stateFileSignature, StringComparison.Ordinal))
         {
             State = AppState.Load(Root);
-            if (State.SchemaTooNew) ReadOnly = true;
+            Supervisor.LegacyRootPath = RootMoved ? State.RootPath : null;
         }
         ScanAdoption();
+        // 外部进程（如 CLI repair-paths）修好后要能自恢复：重算计划并按当前事实重定只读，
+        // 而不是只进不出地置位（否则面板要重启才恢复）。
+        RefreshPathPlan();
+        ReadOnly = State.SchemaTooNew || PathPlan.Count > 0 || RootMoved;
         UpdateRefreshSignatures();
     }
 
@@ -196,8 +215,24 @@ public sealed class AppEngine
         catch (Exception ex) { Log.Warn($"保存 state.json 失败：{ex.Message}"); }
     }
 
+    /// <summary>
+    /// 合并最新落盘状态：另一个进程（CLI/GUI）可能在我构造引擎后登记过组件，
+    /// 用我的旧快照整份写回会把对方登记冲掉。仅在文件可正常解析且非未来 schema 时合并。
+    /// </summary>
+    private void MergeLatestStateFromDisk()
+    {
+        var latest = AppState.Load(Root);
+        if (latest.SchemaTooNew || latest.IsCorrupt) return;
+        foreach (var (id, reg) in latest.Components)
+        {
+            if (!State.Components.ContainsKey(id)) State.Components[id] = reg;
+        }
+        State.RootPath ??= latest.RootPath;
+    }
+
     public ProvisionResult RegisterResult(string id, ProvisionResult result)
     {
+        MergeLatestStateFromDisk();
         State.Components[id] = new ComponentRegistration
         {
             Version = result.Version,
@@ -214,6 +249,7 @@ public sealed class AppEngine
 
     public void Unregister(string id)
     {
+        MergeLatestStateFromDisk();
         State.Components.Remove(id);
         PersistState();
         ScanAdoption();
@@ -226,11 +262,35 @@ public sealed class AppEngine
             throw new InvalidOperationException(
                 $"state.json schema={State.Schema} 高于支持的 {AppState.CurrentSchema}，只读模式下不能修复路径或覆盖状态文件");
         RefreshPathPlan();
-        var anyRunning = Supervisor.Refresh().Any(s => s.Runtime == RuntimeState.Running);
-        RootManager.ApplyRepairPlan(PathPlan, () => anyRunning);
+        // 持全部组件跨进程门修复：CLI/GUI 另一进程不能在修复途中拉起组件。
+        var heldGates = new List<string>();
+        try
+        {
+            foreach (var svc in Descriptors.Services)
+            {
+                if (!CrossProcessGate.TryEnterComponent(Root.RootPath, svc.Id))
+                    throw new InvalidOperationException($"{svc.Name} 正在由另一个进程操作，暂时不能修复路径，请稍候重试");
+                heldGates.Add(svc.Id);
+            }
+            try
+            {
+                // 活查谓词：RootManager 逐项复查，修复期间有人手动拉起组件立即中止后续改写。
+                RootManager.ApplyRepairPlan(PathPlan,
+                    () => Supervisor.Refresh().Any(s => s.Runtime == RuntimeState.Running));
+            }
+            finally
+            {
+                RefreshPathPlan();
+            }
+        }
+        finally
+        {
+            foreach (var heldId in heldGates) CrossProcessGate.ExitComponent(Root.RootPath, heldId);
+        }
         State.RootPath = Root.RootPath;
         State.IsCorrupt = false;
         PersistState();
+        Supervisor.LegacyRootPath = null;
         RefreshPathPlan();
         ReadOnly = State.SchemaTooNew;
         Log.Info("根路径修复完成");
@@ -250,6 +310,17 @@ public sealed class AppEngine
             changedPorts[keyId] = (int)Math.Round(number);
         }
         if (changedPorts.Count == 0) return null;
+
+        // 保留端口：ES transport.port(9300, 模板硬编码非托管) 与 epmd(4369) 不能被托管端口占用，
+        // 否则同进程自冲突或与第二个绿色环境互撞，只能等启动超时才发现。
+        foreach (var (keyId, port) in changedPorts)
+        {
+            if (port is 9300 or 4369)
+            {
+                var def = Descriptors.ManagedKey(keyId)!;
+                return $"{Descriptors.ById(def.ComponentId)?.Name ?? def.ComponentId} {def.Label}：端口 {port} 是保留端口（ES 传输端口/Erlang epmd），请改选其他端口";
+            }
+        }
 
         static string ComponentName(ManagedKeyDef def) =>
             Descriptors.ById(def.ComponentId)?.Name ?? def.ComponentId;
@@ -277,7 +348,7 @@ public sealed class AppEngine
             if (listeners.TryGetValue(newPort, out var pid))
             {
                 string? name = null;
-                try { name = Process.GetProcessById(pid).ProcessName; } catch { }
+                try { using var proc = Process.GetProcessById(pid); name = proc.ProcessName; } catch { }
                 return $"{ComponentName(def)} {def.Label}：目标端口 {newPort} 已被 {name ?? "未知进程"}（PID {pid}）占用，请改选其他端口";
             }
         }
@@ -324,6 +395,20 @@ public sealed class AppEngine
             .Cast<string>()
             .ToList();
 
+        // 持受影响组件的跨进程门完成“检查+落盘”，防止另一进程在窗口期启停/改写同一文件；
+        // 重启阶段在门外执行（RestartAsync 自己取门），避免自锁。
+        var heldGates = new List<string>();
+        HashSet<string>? runningBefore = null;
+        try
+        {
+            foreach (var gateId in affected)
+            {
+                if (!CrossProcessGate.TryEnterComponent(Root.RootPath, gateId))
+                    throw new InvalidOperationException(
+                        $"{Descriptors.ById(gateId)?.Name ?? gateId} 正在由另一个进程操作，暂时不能保存配置，请稍候重试");
+                heldGates.Add(gateId);
+            }
+
         if (!restartAffected)
         {
             foreach (var (keyId, number, _) in changes)
@@ -344,7 +429,6 @@ public sealed class AppEngine
         }
 
         // 必须在写入新端口前记录哪些组件正在运行：端口改写后仍要用旧进程的 PID/实际端口去停止。
-        HashSet<string>? runningBefore = null;
         if (restartAffected)
         {
             runningBefore = affected
@@ -353,18 +437,44 @@ public sealed class AppEngine
         }
 
         Config.SaveManagedBatch(changes);
+        }
+        finally
+        {
+            foreach (var heldId in heldGates) CrossProcessGate.ExitComponent(Root.RootPath, heldId);
+        }
 
         if (!restartAffected)
         {
             RefreshPathPlan();
             return;
         }
+        // 配置已落盘；逐组件重启，失败收集后统一报告“已保存但重启失败”，不回滚配置、不误报保存失败。
+        var restartFailures = new List<string>();
+        var cancelled = false;
         foreach (var id in affected)
         {
-            if (runningBefore!.Contains(id))
+            if (!runningBefore!.Contains(id)) continue;
+            try
+            {
                 await Supervisor.RestartAsync(id, progress, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+                restartFailures.Add($"{Descriptors.ById(id)?.Name ?? id}：重启已取消（配置已保存，组件可能已停止）");
+                break;
+            }
+            catch (Exception ex)
+            {
+                restartFailures.Add($"{Descriptors.ById(id)?.Name ?? id}：{ex.Message}");
+            }
         }
         RefreshPathPlan();
+        if (restartFailures.Count > 0)
+        {
+            var prefix = cancelled ? "配置已保存，但重启被取消：" : "配置已保存，但以下组件重启失败：";
+            throw new InvalidOperationException(prefix + string.Join("；", restartFailures));
+        }
     }
 
     /// <summary>按实测基线估算的已安装组件空闲内存总占用（MB）。</summary>

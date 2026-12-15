@@ -24,17 +24,19 @@ internal static class Program
     {
         var root = RootContext.FromExecutable();
 
-        if (args.Any(a => string.Equals(a, "--self-test", StringComparison.OrdinalIgnoreCase)))
+        // --self-test 只认单独出现：混在其它命令里（如 status --self-test）仍按原命令执行。
+        if (args.Length == 1 && string.Equals(args[0], "--self-test", StringComparison.OrdinalIgnoreCase))
         {
             if (!Console.IsOutputRedirected) AttachConsole(-1);
             ConfigureConsoleEncoding();
             ApplicationConfiguration.Initialize();
             var engine = new AppEngine(root);
-            using var form = new MainForm(engine);
+            using var form = new MainForm(engine, headlessTest: true);
             form.Show();
             Application.DoEvents();
             _ = engine.Supervisor.Refresh();
             Console.WriteLine("PANEL_SELFTEST_OK");
+            form.RequestExit();
             form.Close();
             return 0;
         }
@@ -60,21 +62,32 @@ internal static class Program
         }
 
         // GUI：单实例。已有实例时发唤起信号后退出。
+        var mutexOwned = false;
         try
         {
             _mutex = new Mutex(initiallyOwned: false, "Local\\MiddlewareConsole");
-            if (!_mutex.WaitOne(0))
+            try { mutexOwned = _mutex.WaitOne(0); }
+            catch (AbandonedMutexException) { mutexOwned = true; /* 前任实例被强杀，本实例已接管 */ }
+            if (!mutexOwned)
             {
-                try
+                // 对方可能还在启动（构造引擎+探测较慢、管道未监听），有限重试唤起而不是直接退出装没事。
+                for (var attempt = 0; attempt < 5 && !mutexOwned; attempt++)
                 {
-                    using var client = new NamedPipeClientStream(".", "MiddlewareConsole.ShowPanel", PipeDirection.Out);
-                    client.Connect(2000);
-                    using var writer = new StreamWriter(client);
-                    writer.WriteLine("SHOW");
-                    writer.Flush();
+                    try
+                    {
+                        using var client = new NamedPipeClientStream(".", "MiddlewareConsole.ShowPanel", PipeDirection.Out);
+                        client.Connect(500);
+                        using var writer = new StreamWriter(client);
+                        writer.WriteLine("SHOW");
+                        writer.Flush();
+                        return 0;
+                    }
+                    catch
+                    {
+                        try { mutexOwned = _mutex.WaitOne(0); } catch (AbandonedMutexException) { mutexOwned = true; }
+                    }
                 }
-                catch { }
-                return 0;
+                if (!mutexOwned) return 0;
             }
         }
         catch { /* 互斥失败不阻断启动 */ }
@@ -83,16 +96,23 @@ internal static class Program
         {
             ApplicationConfiguration.Initialize();
             Application.SetColorMode(SystemColorMode.System);
+            // 唤起管道先于慢构造启动：窗口出现前收到的 SHOW 也能排队（回调里 _form 为空则忽略，
+            // 第二实例的重试会再发一次）。
+            StartWakePipe();
             var engine = new AppEngine(root);
             _form = new MainForm(engine);
-            StartWakePipe();
             Application.Run(_form);
             return 0;
         }
         finally
         {
             _pipeCts?.Cancel();
-            _mutex?.ReleaseMutex();
+            if (mutexOwned)
+            {
+                try { _mutex?.ReleaseMutex(); } catch { }
+            }
+            try { _mutex?.Dispose(); } catch { }
+            _mutex = null;
         }
     }
 

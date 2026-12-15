@@ -20,6 +20,7 @@ public static class Theme
     public static readonly Color Hover = Color.FromArgb(238, 241, 245);
     public static readonly Color Disabled = Color.FromArgb(233, 235, 238);
 
+    // 静态字体为进程级共享资源：只读不释放（任何地方都不要 Dispose 它们）。
     public static readonly Font H1 = new("Microsoft YaHei UI", 17f, FontStyle.Bold);
     public static readonly Font H2 = new("Microsoft YaHei UI", 12f, FontStyle.Bold);
     public static readonly Font H3 = new("Microsoft YaHei UI", 10.5f, FontStyle.Bold);

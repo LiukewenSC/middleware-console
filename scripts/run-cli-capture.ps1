@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   运行 MiddlewareConsole CLI 并捕获输出与退出码。
   仅用于不会留下后台子进程的命令（status/install/repair/remove/repair-paths/help）。
