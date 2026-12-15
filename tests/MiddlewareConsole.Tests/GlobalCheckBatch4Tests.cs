@@ -315,6 +315,7 @@ public class GlobalCheckBatch4Tests : IDisposable
     {
         var root = NewRoot();
         WriteFile(root, "data/mysql/.middleware-console-initialized", "2026-01-01");
+        WriteFile(root, "data/mysql/ibdata1", "initialized-data");
         var port = FreePort();
         var zip = MakeZip("mysql.zip",
         [
@@ -356,7 +357,9 @@ public class GlobalCheckBatch4Tests : IDisposable
         var ex = await Assert.ThrowsAsync<ProvisionException>(() =>
             provisioner.InstallAsync("mysql", new InstallOptions(zip), null, CancellationToken.None));
         sw.Stop();
-        Assert.Contains("数据目录", ex.Message);
+        // 无初始化标志的残留自动清理后走全新初始化；假 mysqld(ping) 初始化失败应快速给出指引而非等满超时。
+        Assert.True(ex.Message.Contains("初始化失败"), ex.Message);
+        Assert.False(File.Exists(Path.Combine(root.RootPath, "data", "mysql", "dummy.txt")));
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(40), $"无法登录的残缺数据目录应快速失败而不是等满超时，实际 {sw.Elapsed}");
     }
 

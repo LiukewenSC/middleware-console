@@ -144,4 +144,43 @@ public class ProvisionerAndConfigStoreTests : IDisposable
         Assert.False(Supervisor.IsOurProcess(mysql, root, null, "mysqld", pidFileMatches: false));
         Assert.False(Supervisor.IsOurProcess(mysql, root, null, "java", pidFileMatches: true));
     }
+
+    [Fact]
+    public void MysqlDataInit_CleansResidueOnlyWhenUninitialized()
+    {
+        var dataDir = Path.Combine(_dir, "data", "mysql");
+        Directory.CreateDirectory(Path.Combine(dataDir, "junk"));
+        File.WriteAllText(Path.Combine(dataDir, "auto.cnf"), "stub");
+        File.WriteAllText(Path.Combine(dataDir, "junk", "x.bin"), "x");
+        Assert.False(Provisioner.IsMysqlDataInitialized(dataDir));
+        Provisioner.CleanUninitializedMysqlDataDir(dataDir);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(dataDir));
+
+        File.WriteAllText(Path.Combine(dataDir, "ibdata1"), "real");
+        File.WriteAllText(Path.Combine(dataDir, "keep.bin"), "keep");
+        Assert.True(Provisioner.IsMysqlDataInitialized(dataDir));
+        Provisioner.CleanUninitializedMysqlDataDir(dataDir);
+        Assert.True(File.Exists(Path.Combine(dataDir, "keep.bin")));
+    }
+
+    [Fact]
+    public async Task MysqlStart_Uninitialized_FailsFastWithGuidance()
+    {
+        var root = Root();
+        root.EnsureLayout();
+        var mysql = Descriptors.ById("mysql")!;
+        Templates.WriteAll(mysql, root, overwrite: true);
+        // 改用少见端口，避免本机其他 MySQL 占用 3306 时先触发端口冲突分支
+        var iniPath = Path.Combine(_dir, "mysql", "my.ini");
+        File.WriteAllText(iniPath, File.ReadAllText(iniPath).Replace("port=3306", "port=13308"));
+        Directory.CreateDirectory(Path.Combine(_dir, "mysql", "bin"));
+        File.WriteAllText(Path.Combine(_dir, "mysql", "bin", "mysqld.exe"), "");
+        var config = new ConfigStore(root);
+        var sup = new Supervisor(root, config, new DevLog(root), () => false,
+            _ => (InstallState.Installed, "8.4.13"));
+
+        var ex = await Assert.ThrowsAsync<SupervisorException>(() => sup.StartAsync("mysql"));
+        Assert.Contains("尚未初始化", ex.Message);
+        Assert.Contains("repair mysql", ex.Message);
+    }
 }

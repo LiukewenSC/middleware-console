@@ -453,6 +453,8 @@ public sealed class Supervisor
                 runtime = RuntimeState.Stopped;
                 if (install == InstallState.NotInstalled)
                     message = "未安装";
+                else if (install == InstallState.NeedsRepair)
+                    message = "已安装但未通过验证，请执行修复";
                 else if (_config.ErrorsForComponent(d).Any())
                     message = "配置错误（请查看诊断）";
                 else
@@ -945,6 +947,11 @@ public sealed class Supervisor
                 throw new SupervisorException($"{d.Name} 端口配置缺失或无效，无法启动");
             if (d.HealthKind == HealthKind.RabbitApi && _config.GetSecondaryPort(id) is null)
                 throw new SupervisorException($"{d.Name} 管理台端口配置缺失或无效，无法启动");
+            // MySQL 数据未初始化时直接启动必然以 ibdata1 错误失败并等满超时：快速拒绝并给出下一步。
+            if (d.Id == "mysql" && !Provisioner.IsMysqlDataInitialized(d.DataPath(_root)))
+                throw new SupervisorException(
+                    "MySQL 数据目录尚未初始化（缺少 ibdata1），上次安装的初始化未完成，不能直接启动。\r\n" +
+                    "下一步：确认端口空闲（或在 MySQL 页改用空闲端口），然后执行修复（repair mysql）完成初始化，再启动。");
 
             JavaRuntimeInfo? javaInfo = null;
             if (d.Id == "nacos")
@@ -1010,7 +1017,9 @@ public sealed class Supervisor
             var tail = LogTail(d);
             _log.Warn($"{d.Name} 启动超时。{tail}");
             await AbortStartAsync(d, launchedPid, baselineOwned);
-            throw new SupervisorException($"{d.Name} 启动超时（{d.StartupTimeoutSec} 秒未就绪）。日志：{d.MainLogPath(_root)}\r\n{tail}");
+            throw new SupervisorException(
+                $"{d.Name} 启动超时（{d.StartupTimeoutSec} 秒未就绪）。日志：{d.MainLogPath(_root)}\r\n" +
+                $"下一步：查看下方日志末尾定位原因（常见：端口被占用、配置错误、数据未初始化），确认后重试启动；仍失败可执行修复（repair {d.Id}）。\r\n{tail}");
         }
         catch (OperationCanceledException)
         {

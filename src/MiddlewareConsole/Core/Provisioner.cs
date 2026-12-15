@@ -690,19 +690,42 @@ public sealed class Provisioner
         }
     }
 
+    /// <summary>数据目录是否已有真实初始化数据（ibdata1 或系统库目录）。仅有 auto.cnf 等残留不算。</summary>
+    internal static bool IsMysqlDataInitialized(string dataDir) =>
+        File.Exists(Path.Combine(dataDir, "ibdata1")) || Directory.Exists(Path.Combine(dataDir, "mysql"));
+
+    /// <summary>清理未初始化数据目录的失败残留；已初始化则绝不删除任何文件。</summary>
+    internal static void CleanUninitializedMysqlDataDir(string dataDir)
+    {
+        if (IsMysqlDataInitialized(dataDir) || !Directory.Exists(dataDir)) return;
+        foreach (var entry in Directory.EnumerateFileSystemEntries(dataDir))
+        {
+            if (Directory.Exists(entry)) Directory.Delete(entry, recursive: true);
+            else File.Delete(entry);
+        }
+    }
+
     private async Task InitMysqlAsync(IProgress<OperationProgress>? progress, CancellationToken ct)
     {
         var d = Descriptors.ById("mysql")!;
         var dataDir = d.DataPath(_root);
         Directory.CreateDirectory(dataDir);
         var marker = Path.Combine(dataDir, ".middleware-console-initialized");
-        if (File.Exists(marker))
+        var initialized = IsMysqlDataInitialized(dataDir);
+        if (!initialized)
+        {
+            // 未初始化残留（如失败启动生成的 auto.cnf）：此时绝无真实数据，自动清理后走全新初始化，不再让用户对着损坏目录反复失败。
+            var hadResidue = Directory.EnumerateFileSystemEntries(dataDir).Any();
+            CleanUninitializedMysqlDataDir(dataDir);
+            if (hadResidue)
+                _log.Info("MySQL 数据目录未初始化，已清理失败残留并重新初始化");
+        }
+        if (File.Exists(marker) && initialized)
         {
             _log.Info("MySQL 初始化完成标记已存在，跳过初始化");
             return;
         }
-        var existing = Directory.EnumerateFileSystemEntries(dataDir, "*", SearchOption.AllDirectories)
-            .Any(p => !string.Equals(Path.GetFileName(p), ".middleware-console-initialized", StringComparison.OrdinalIgnoreCase));
+        var existing = initialized;
 
         // 端口取自刚生成的配置并校验有效，且启动临时实例前必须空闲。
         var cfg = new ConfigStore(_root);
@@ -713,7 +736,7 @@ public sealed class Provisioner
             throw new ProvisionException($"MySQL 配置错误，无法初始化：{err}");
         }
         if (TcpTable.PortOwner(port) is int occupiedBy)
-            throw new ProvisionException($"MySQL 初始化失败：端口 {port} 已被其他进程占用（PID {occupiedBy}），请先停止占用进程或修改端口后重试");
+            throw new ProvisionException($"MySQL 初始化失败：端口 {port} 已被其他进程占用（PID {occupiedBy}）。\r\n下一步：先停止占用该端口的 MySQL（可能是另一套运行时），或在 MySQL 页把端口改成空闲端口（如 3308），然后执行修复（repair mysql）重新初始化。");
 
         Directory.CreateDirectory(_root.ToolLogDir);
         var initLog = Path.Combine(_root.ToolLogDir, "mysql-init.log");
