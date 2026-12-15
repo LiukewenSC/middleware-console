@@ -26,19 +26,22 @@ public static class Templates
             case "redis": WriteRedis(root, overwrite); break;
             case "rabbitmq": WriteRabbit(root, overwrite); break;
             case "es": WriteElastic(root, overwrite); break;
+            default: throw new InvalidOperationException($"未知组件配置模板：{d.Id}");
         }
     }
 
     private static void WriteMysql(RootContext root, bool overwrite)
     {
         Directory.CreateDirectory(Path.Combine(root.DataDir, "mysql"));
+        // log_error 指向 logs\，模板写入时顺带保证目录在（中途被删过时全新安装不因日志目录缺失冒烟失败）。
+        Directory.CreateDirectory(root.LogsDir);
         var slash = root.ToSlash(root.Combine("mysql"));
         var data = root.ToSlash(Path.Combine(root.DataDir, "mysql"));
         var log = root.ToSlash(Path.Combine(root.LogsDir, "mysql-error.log"));
         Write(root.Combine("mysql", "my.ini"), $$"""
             [mysqld]
-            basedir={{slash}}
-            datadir={{data}}
+            basedir="{{slash}}"
+            datadir="{{data}}"
             port=3306
             bind-address=127.0.0.1
             mysqlx=0
@@ -58,7 +61,7 @@ public static class Templates
             skip-log-bin
             innodb_flush_log_at_trx_commit=2
             max_allowed_packet=64M
-            log_error={{log}}
+            log_error="{{log}}"
             log_error_verbosity=2
 
             [client]
@@ -120,8 +123,8 @@ public static class Templates
             http.port: 9200
             transport.port: 9300
 
-            path.data: {{data}}
-            path.logs: {{logs}}
+            path.data: "{{data}}"
+            path.logs: "{{logs}}"
 
             # Local test: disable security authentication
             xpack.security.enabled: false

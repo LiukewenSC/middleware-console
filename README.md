@@ -7,7 +7,7 @@
 ## 当前状态
 
 - OpenSpec change 的规划与主体实现已完成（change 名 `add-portable-devcenter` 为历史命名）：单 exe、GUI + CLI、组件安装/接管/修复/移除、托管配置、搬家修复、托盘与单实例。
-- 已在隔离运行时 `runtime\test-runtime` 完成四组件安装、启停、配置保存、复制目录后的路径修复等端到端验证；`dotnet test` 31 项通过。
+- 已在隔离运行时 `runtime\test-runtime` 完成四组件安装、启停、配置保存、复制目录后的路径修复等端到端验证；`dotnet test` 117 项通过。
 - 旧的 PowerShell 实现保存在 `legacy\` 作参照；当前在用的 `C:\Java\DB` 运行时未被本仓库改动。
 - 尚未完成：代码签名、跨大版本升级、应用自更新（见“已知限制”）。
 
@@ -81,7 +81,7 @@ MiddlewareConsole.exe remove <id> [--with-data] [--with-logs]
 MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 ```
 
-目标别名：`mysql`、`redis`、`rabbitmq`（也接受 `rabbit` / `mq`）、`es`（也接受 `elasticsearch`）、`all`。安装 id 为 `mysql` / `redis` / `rabbitmq` / `es`（RabbitMQ 会自动处理 Erlang 依赖）。
+目标别名：`mysql`、`redis`、`rabbitmq`（也接受 `rabbit` / `mq`）、`es`（也接受 `elasticsearch`）、`all`。安装/修复/移除同样接受这些别名（`all` 不是可安装 id；`erlang` 不能单独启停，但可单独安装），id 为 `mysql` / `redis` / `rabbitmq` / `es`（RabbitMQ 会自动处理 Erlang 依赖）。
 
 ## 安装与接管
 
@@ -131,7 +131,7 @@ MiddlewareConsole.exe repair-paths          修复搬家后的路径配置
 
 ## 测试
 
-- `dotnet test`：31 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、RabbitMQ 独立节点名、状态文件损坏识别、catalog 校验。
+- `dotnet test`：117 项，覆盖配置保真改写（BOM/CRLF/行内注释/缺键/重复键）、保存校验、ES 堆同步、目录搬家计划、下载续传、zip-slip 防护、安装回滚、磁盘预检、进程归属、日志轮转、CLI 别名、RabbitMQ 独立节点名、状态文件损坏识别、catalog 校验。
 - 隔离运行时 `runtime\test-runtime`：四个组件均已安装并完成启停/配置/搬家验证，可直接试用；该目录已 gitignore，可随时删除。
 - 端到端已覆盖：本地 zip 安装（Redis/MySQL/Erlang+RabbitMQ/ES）、冒烟验证、修复保留配置、GUI 首页/中间件页启停、单实例与托盘唤起、每组件配置保存、搬家修复、分发包在空目录自举。
 

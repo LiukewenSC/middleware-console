@@ -15,9 +15,18 @@ public class CardPanel : Panel
     public CardPanel()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                 ControlStyles.SupportsTransparentBackColor, true);
         BackColor = Theme.Card;
         Padding = new Padding(18);
+    }
+
+    /// <summary>圆角外的四角填父容器底色（而不是控件默认的整矩形白底），避免灰底上出现方形白角。</summary>
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        var parentColor = Parent?.BackColor ?? Theme.Background;
+        using var brush = new SolidBrush(parentColor);
+        e.Graphics.FillRectangle(brush, ClientRectangle);
     }
 
     protected override void OnPaint(PaintEventArgs e)

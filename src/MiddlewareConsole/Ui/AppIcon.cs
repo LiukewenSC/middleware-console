@@ -15,6 +15,7 @@ public static class AppIcon
             }
         }
         catch { /* 取不到 exe 图标时回退到系统默认图标 */ }
-        return SystemIcons.Application;
+        // 返回自有克隆（而非共享的 SystemIcons.Application），调用方可以安全 Dispose。
+        return new Icon(SystemIcons.Application, new Size(size, size));
     }
 }

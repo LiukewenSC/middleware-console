@@ -74,30 +74,38 @@ public static class CliRunner
                 {
                     var target = Descriptors.ResolveTarget(args.ElementAtOrDefault(1));
                     if (target is null) { Console.WriteLine(Usage); return 1; }
+                    if (target == "erlang")
+                    {
+                        Console.WriteLine("[FAIL] Erlang 是 RabbitMQ 的运行时依赖，不能单独启停；请对 rabbitmq（rmq/rabbit/mq）操作");
+                        return 1;
+                    }
                     return await RunLifecycleAsync(engine, action, target, progress, ct);
                 }
                 case "install":
                 {
-                    var id = args.ElementAtOrDefault(1)?.ToLowerInvariant();
+                    if (!ValidateOptions(args, ["--file"])) { Console.WriteLine(Usage); return 1; }
+                    var id = NormalizeCatalogId(args.ElementAtOrDefault(1));
                     var entry = id is null ? null : engine.Catalog.Find(id);
-                    if (entry is null) { Console.WriteLine($"清单中没有组件 {id}"); Console.WriteLine(Usage); return 1; }
-                    var local = GetOptionValue(args, "--file");
+                    if (id is null || entry is null) { Console.WriteLine($"清单中没有组件 {args.ElementAtOrDefault(1)}"); Console.WriteLine(Usage); return 1; }
+                    if (!TryGetFileOption(args, out var local)) { Console.WriteLine("错误：--file 后必须跟本地 zip 路径（或直接不写 --file 走在线安装）"); Console.WriteLine(Usage); return 1; }
                     var result = await InstallWithRegistrationAsync(engine, id, new InstallOptions(local), progress, ct);
                     Console.WriteLine($"[ OK ] {id} {result.Version} 安装完成（来源 {result.Source}）");
                     return 0;
                 }
                 case "repair":
                 {
-                    var id = args.ElementAtOrDefault(1)?.ToLowerInvariant();
+                    if (!ValidateOptions(args, ["--file"])) { Console.WriteLine(Usage); return 1; }
+                    var id = NormalizeCatalogId(args.ElementAtOrDefault(1));
                     if (id is null || engine.Catalog.Find(id) is null) { Console.WriteLine(Usage); return 1; }
-                    var local = GetOptionValue(args, "--file");
+                    if (!TryGetFileOption(args, out var local)) { Console.WriteLine("错误：--file 后必须跟本地 zip 路径（或直接不写 --file 走在线修复）"); Console.WriteLine(Usage); return 1; }
                     var result = await InstallWithRegistrationAsync(engine, id, new InstallOptions(local, Repair: true), progress, ct);
                     Console.WriteLine($"[ OK ] {id} {result.Version} 修复完成");
                     return 0;
                 }
                 case "remove":
                 {
-                    var id = args.ElementAtOrDefault(1)?.ToLowerInvariant();
+                    if (!ValidateOptions(args, ["--with-data", "--with-logs"])) { Console.WriteLine(Usage); return 1; }
+                    var id = NormalizeCatalogId(args.ElementAtOrDefault(1));
                     if (id is null || Descriptors.ById(id) is null) { Console.WriteLine(Usage); return 1; }
                     var withData = HasFlag(args, "--with-data");
                     var withLogs = HasFlag(args, "--with-logs");
@@ -132,7 +140,7 @@ public static class CliRunner
         }
         catch (ProvisionException ex)
         {
-            if (ex.Partial is not null) engine.RegisterResult(ProvisionId(args), ex.Partial);
+            // 部分安装的登记只由 InstallWithRegistrationAsync 做一次（规范 id），此处不再重复登记。
             Console.WriteLine($"[FAIL] {ex.Message}");
             return 1;
         }
@@ -143,7 +151,46 @@ public static class CliRunner
         }
     }
 
-    private static string ProvisionId(string[] args) => args.ElementAtOrDefault(1)?.Trim().ToLowerInvariant() ?? "";
+    /// <summary>与启停共用别名解析（rabbit/mq/elasticsearch 等）；all 不是可安装 id。</summary>
+    private static string? NormalizeCatalogId(string? raw)
+    {
+        var target = Descriptors.ResolveTarget(raw);
+        return target is null or "all" ? null : target;
+    }
+
+    /// <summary>拒绝本动词不识别的 --* 选项（--file= 型按前缀名匹配），防止拼写错误被静默忽略。</summary>
+    private static bool ValidateOptions(string[] args, string[] allowed)
+    {
+        foreach (var arg in args.Skip(2))
+        {
+            if (!arg.StartsWith("--", StringComparison.Ordinal)) continue;
+            var name = arg;
+            var eq = arg.IndexOf('=');
+            if (eq > 0) name = arg[..eq];
+            if (!allowed.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"错误：未知选项 {arg}（本命令允许：{string.Join(" ", allowed)}）");
+                return false;
+            }
+            // --with-data 这类布尔旗标不接受 =值 形式。
+            if (eq > 0 && !name.Equals("--file", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"错误：选项 {name} 不接受 =值 形式");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>--file 出现时必须带非空路径值；未出现返回 (true, null) 走在线安装。</summary>
+    private static bool TryGetFileOption(string[] args, out string? local)
+    {
+        local = GetOptionValue(args, "--file");
+        var present = args.Any(a => a.Equals("--file", StringComparison.OrdinalIgnoreCase) ||
+                                    a.StartsWith("--file=", StringComparison.OrdinalIgnoreCase));
+        if (!present) return true;
+        return !string.IsNullOrWhiteSpace(local) && !local.StartsWith("--", StringComparison.Ordinal);
+    }
 
     private static async Task<ProvisionResult> InstallWithRegistrationAsync(
         AppEngine engine, string id, InstallOptions options,

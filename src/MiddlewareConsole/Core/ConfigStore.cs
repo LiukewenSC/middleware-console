@@ -6,8 +6,8 @@ namespace MiddlewareConsole.Core;
 public sealed class ConfigStore
 {
     private readonly RootContext _root;
-    private readonly Dictionary<string, ConfigDocument> _docs = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _errors = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, ConfigDocument> _docs = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, string> _errors = new(StringComparer.OrdinalIgnoreCase);
 
     public ConfigStore(RootContext root) => _root = root;
 
@@ -59,11 +59,27 @@ public sealed class ConfigStore
         }
     }
 
-    /// <summary>重新读取全部托管文件。返回错误数。</summary>
+    /// <summary>重新读取全部托管文件。返回错误数。中途异常时保留上次解析结果（不清空缓存）。</summary>
     public int Reload()
     {
-        _docs.Clear();
-        _errors.Clear();
+        var oldDocs = _docs;
+        var oldErrors = _errors;
+        _docs = new Dictionary<string, ConfigDocument>(StringComparer.OrdinalIgnoreCase);
+        _errors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            return ReloadCore();
+        }
+        catch
+        {
+            _docs = oldDocs;
+            _errors = oldErrors;
+            throw;
+        }
+    }
+
+    private int ReloadCore()
+    {
         foreach (var svc in Descriptors.Services)
         {
             var installed = File.Exists(svc.ExePath(_root));
@@ -94,18 +110,98 @@ public sealed class ConfigStore
                 if (!File.Exists(Abs(key.FileRel))) continue;
                 var doc = GetDocument(key.FileRel, key.Format);
                 if (doc is null) continue;
-                var values = doc.GetAllValues(key.ConfigKey, key.Section);
-                if (values.Count == 0)
+
+                // SyncSections：每个 section 都必须有该键（如 MySQL port 的 [mysqld]/[client] 两边）。
+                var sections = key.SyncSections is { Length: > 0 } ss ? ss : new[] { key.Section };
+                var values = new List<string>();
+                foreach (var section in sections)
                 {
-                    _errors[key.Id] = "配置缺少键 " + key.ConfigKey;
-                    continue;
+                    var sectionValues = doc.GetAllValues(key.ConfigKey, section);
+                    if (sectionValues.Count == 0)
+                    {
+                        _errors[key.Id] = key.SyncSections is { Length: > 0 }
+                            ? $"配置缺少键 {key.ConfigKey}（[{section}] 段）"
+                            : "配置缺少键 " + key.ConfigKey;
+                        break;
+                    }
+                    values.AddRange(sectionValues);
                 }
+                if (_errors.ContainsKey(key.Id)) continue;
+
+                var decodedForms = new List<string>();
                 foreach (var raw in values)
                 {
-                    if (TryDecodeValid(key, raw, out _, out var error)) continue;
-                    _errors[key.Id] = $"配置值无效（{key.ConfigKey}={raw}）：{error}";
-                    break;
+                    if (!TryDecodeValid(key, raw, out var number, out var error))
+                    {
+                        _errors[key.Id] = $"配置值无效（{key.ConfigKey}={raw}）：{error}";
+                        break;
+                    }
+                    decodedForms.Add(key.Kind == "Enum"
+                        ? key.Decode(raw).Option ?? raw
+                        : (number?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? raw));
                 }
+                if (_errors.ContainsKey(key.Id)) continue;
+
+                // 同作用域重复键且值不一致：解析器多为“后值生效”，只认首行会静默失效，必须报错。
+                if (decodedForms.Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+                    _errors[key.Id] = $"配置键 {key.ConfigKey} 在文件中有不一致的重复值（{string.Join(" / ", decodedForms.Distinct(StringComparer.OrdinalIgnoreCase))}），后出现的值生效，请通过界面保存统一";
+            }
+        }
+
+        // 同步键校验（ES -Xmx）：Reload 此前只看主行，手改 -Xmx 不一致/缺失/越界要到启动才暴露。
+        foreach (var svc in Descriptors.Services)
+        {
+            foreach (var key in svc.ManagedKeys.Where(k => k.SyncConfigKey is not null))
+            {
+                if (!File.Exists(Abs(key.FileRel))) continue;
+                var doc = GetDocument(key.FileRel, key.Format);
+                if (doc is null || _errors.ContainsKey(key.Id)) continue;
+                var primaryRaw = doc.TryGetValue(key.ConfigKey, out var pr, key.Section) ? pr : null;
+                var primary = primaryRaw is null ? (null, null) : key.Decode(primaryRaw);
+                var syncValues = doc.GetAllValues(key.SyncConfigKey!, key.Section);
+                if (syncValues.Count == 0)
+                {
+                    _errors[key.Id] = $"配置缺少同步键 {key.SyncConfigKey}（须与 {key.ConfigKey} 同值）";
+                    continue;
+                }
+                foreach (var raw in syncValues)
+                {
+                    if (!TryDecodeValid(key, raw, out var number, out var error))
+                    {
+                        _errors[key.Id] = $"同步键 {key.SyncConfigKey} 值无效（{key.SyncConfigKey}={raw}）：{error}";
+                        break;
+                    }
+                    if (primary.Number is not null && number is not null && Math.Abs(primary.Number.Value - number.Value) > 0.001)
+                    {
+                        _errors[key.Id] = $"同步键不一致：{key.ConfigKey}={primaryRaw}，{key.SyncConfigKey}={raw}，两者必须同值";
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 跨组件端口：保留端口与已配置重复在加载期就暴露，不等启动超时。
+        var configuredPorts = new Dictionary<int, List<ManagedKeyDef>>();
+        foreach (var svc in Descriptors.Services)
+        {
+            foreach (var key in svc.ManagedKeys.Where(k => k.Kind is "Port" or "HostPort"))
+            {
+                var port = GetNumeric(key.Id);
+                if (port is not int p) continue;
+                if (p is 9300 or 4369)
+                    _errors[key.Id] = $"端口 {p} 是保留端口（ES 传输端口/Erlang epmd），不能作为托管端口";
+                if (!configuredPorts.TryGetValue(p, out var owners)) configuredPorts[p] = owners = new List<ManagedKeyDef>();
+                owners.Add(key);
+            }
+        }
+        foreach (var (port, owners) in configuredPorts)
+        {
+            if (owners.Count < 2) continue;
+            foreach (var key in owners)
+            {
+                var others = string.Join("、", owners.Where(o => o.Id != key.Id)
+                    .Select(o => $"{Descriptors.ById(o.ComponentId)?.Name ?? o.ComponentId} {o.Label}"));
+                _errors[key.Id] = $"端口 {port} 与 {others} 重复";
             }
         }
         return _errors.Count;
@@ -214,21 +310,76 @@ public sealed class ConfigStore
             planned.Add((def, def.Encode(number, option)));
         }
 
-        // 2) 应用到内存文档。
-        var touched = new Dictionary<string, ConfigDocument>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (def, encoded) in planned)
+        // 2) 应用到内存文档。先按文件备份原字节，写入中途失败时恢复已写文件（批量保存事务性）。
+        var backups = new Dictionary<string, byte[]?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var fileRel in planned.Select(p => p.Def.FileRel).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            var doc = GetDocument(def.FileRel, def.Format, reload: true)
-                      ?? throw new InvalidOperationException($"配置文件不存在或不可读：{def.FileRel}（{_errors.GetValueOrDefault(def.FileRel, "")}）");
-            doc.SetValue(def.ConfigKey, encoded, def.AllOccurrences, def.Section);
-            if (def.SyncConfigKey is not null)
-                doc.SetValue(def.SyncConfigKey, encoded, false, def.Section);
-            touched[def.FileRel] = doc;
+            var abs = Abs(fileRel);
+            backups[fileRel] = File.Exists(abs) ? File.ReadAllBytes(abs) : null;
         }
+        var touched = new Dictionary<string, ConfigDocument>(StringComparer.OrdinalIgnoreCase);
+        var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var (def, encoded) in planned)
+            {
+                var doc = GetDocument(def.FileRel, def.Format, reload: true)
+                          ?? throw new InvalidOperationException($"配置文件不存在或不可读：{def.FileRel}（{_errors.GetValueOrDefault(def.FileRel, "")}）");
+                var value = encoded;
+                if (def.Kind == "HostPort" && doc.TryGetValue(def.ConfigKey, out var currentRaw, def.Section))
+                {
+                    // 保留已配置的绑定主机（如 0.0.0.0:5672），不要在改端口时静默收紧到回环。
+                    var host = currentRaw.Trim().Trim('"');
+                    var colon = host.LastIndexOf(':');
+                    if (colon > 0 && !host[..colon].Any(char.IsWhiteSpace))
+                    {
+                        var portPart = encoded[(encoded.LastIndexOf(':') + 1)..];
+                        value = $"{host[..colon]}:{portPart}";
+                    }
+                }
+                if (def.SyncSections is { Length: > 0 } syncSections)
+                {
+                    // 逐 section 同步：已存在则改写全部出现处，缺失则补入该 section（不能只改一边）。
+                    foreach (var section in syncSections)
+                    {
+                        if (doc.Exists(def.ConfigKey, section))
+                            doc.SetValue(def.ConfigKey, value, allOccurrences: true, section);
+                        else
+                            doc.SetValue(def.ConfigKey, value, allOccurrences: false, section);
+                    }
+                }
+                else
+                {
+                    // 托管键改写全部出现处，避免同文件重复行后值生效导致保存静默失效。
+                    doc.SetValue(def.ConfigKey, value, allOccurrences: true, def.Section);
+                }
+                if (def.SyncConfigKey is not null)
+                    doc.SetValue(def.SyncConfigKey, value, allOccurrences: true, def.Section);
+                touched[def.FileRel] = doc;
+            }
 
-        // 3) 逐个原子写入（每个文件自身保证不半写）。
-        foreach (var (fileRel, doc) in touched)
-            doc.Save(Abs(fileRel));
+            // 3) 逐个原子写入（每个文件自身保证不半写；跨文件靠上面的备份回滚）。
+            foreach (var (fileRel, doc) in touched)
+            {
+                doc.Save(Abs(fileRel));
+                written.Add(fileRel);
+            }
+        }
+        catch
+        {
+            foreach (var fileRel in written)
+            {
+                try
+                {
+                    var abs = Abs(fileRel);
+                    if (backups[fileRel] is { } bytes) AtomicFile.WriteBytes(abs, bytes);
+                    else if (File.Exists(abs)) File.Delete(abs);
+                }
+                catch { /* 回滚失败也要把原始异常抛给调用方 */ }
+            }
+            Reload();
+            throw;
+        }
 
         Reload();
     }
@@ -238,7 +389,8 @@ public sealed class ConfigStore
     {
         var doc = GetDocument(def.FileRel, def.Format, reload: true)
                   ?? throw new InvalidOperationException($"配置文件不存在：{def.FileRel}");
-        doc.SetValue(def.ConfigKey, encodedValue, false, def.Section);
+        // 路径键重复行必须全改：只改首行会让后行旧路径继续生效，搬家修复却自称成功。
+        doc.SetValue(def.ConfigKey, encodedValue, allOccurrences: true, def.Section);
         doc.Save(Abs(def.FileRel));
         Reload();
     }

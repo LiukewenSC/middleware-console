@@ -630,7 +630,7 @@ public class ReviewFixTests : IDisposable
         root.EnsureLayout();
         var zip = MakeZip("gate.zip", [("top/redis-server.exe", "fake")]);
         var provisioner = MakeProvisioner(root, RedisCatalog(HashUtil.Sha256File(zip)));
-        Assert.True(CrossProcessGate.TryEnterProvision());
+        Assert.True(CrossProcessGate.TryEnterProvision(root.RootPath));
         try
         {
             var ex = await Assert.ThrowsAsync<ProvisionException>(() =>
@@ -639,7 +639,7 @@ public class ReviewFixTests : IDisposable
         }
         finally
         {
-            CrossProcessGate.ExitProvision();
+            CrossProcessGate.ExitProvision(root.RootPath);
         }
     }
 

@@ -27,6 +27,8 @@ public sealed class ManagedKeyDef
     public string[]? Options { get; init; }
     /// <summary>HeapMB 同步的另一个键（-Xmx）。</summary>
     public string? SyncConfigKey { get; init; }
+    /// <summary>INI 同名键需在多个 section 各写一份（如 MySQL port 在 mysqld/client）；非空时逐 section 校验与保存。</summary>
+    public string[]? SyncSections { get; init; }
     public string UnitLabel { get; init; } = "";
     /// <summary>是否为内存类键（参与预设与估算）。</summary>
     public bool IsMemory { get; init; }
@@ -34,12 +36,21 @@ public sealed class ManagedKeyDef
     public double EstimateFactor { get; init; }
     public double EstimateBaseline { get; init; }
 
+    /// <summary>Enum 规范值：与 Options 大小写不一致时回写规范写法。</summary>
+    private string CanonicalOption(string? optionValue)
+    {
+        if (string.IsNullOrWhiteSpace(optionValue) || Options is null)
+            throw new ArgumentException("缺少选项值");
+        var hit = Options.FirstOrDefault(o => string.Equals(o, optionValue, StringComparison.OrdinalIgnoreCase));
+        return hit ?? throw new ArgumentException($"{Label} 的值不在允许范围内：{string.Join(" / ", Options)}");
+    }
+
     /// <summary>把界面数值/选项编码为配置文件中的原始值。</summary>
     public string Encode(double numericValue, string? optionValue)
     {
         return Kind switch
         {
-            "Enum" => optionValue ?? throw new ArgumentException("缺少选项值"),
+            "Enum" => CanonicalOption(optionValue),
             "Port" => ((long)Math.Round(numericValue)).ToString(),
             "HostPort" => $"127.0.0.1:{((long)Math.Round(numericValue))}",
             "MemoryMB" => $"{((long)Math.Round(numericValue))}{Suffix}",
@@ -79,11 +90,15 @@ public sealed class ManagedKeyDef
     {
         if (Kind == "Enum")
         {
-            if (string.IsNullOrWhiteSpace(optionValue) || Options is null || !Options.Contains(optionValue))
+            if (string.IsNullOrWhiteSpace(optionValue) || Options is null ||
+                !Options.Contains(optionValue, StringComparer.OrdinalIgnoreCase))
                 throw new ArgumentException($"{Label} 的值不在允许范围内：{string.Join(" / ", Options ?? [])}");
             return;
         }
-        if (double.IsNaN(numericValue) || numericValue < Min || numericValue > Max)
+        // 托管数值单位均为整数（MB/MiB/端口/堆），小数在 Encode 时会被静默舍入，必须在校验层拒绝。
+        if (double.IsNaN(numericValue) || double.Truncate(numericValue) != numericValue)
+            throw new ArgumentException($"{Label} 的值 {numericValue.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} 必须是整数");
+        if (numericValue < Min || numericValue > Max)
         {
             var range = Kind is "Port" or "HostPort"
                 ? $"允许范围 {Min:0}–{Max:0}"
@@ -151,6 +166,8 @@ public sealed class ComponentDescriptor
     public string AccountPassword { get; init; } = "";
     public List<ManagedKeyDef> ManagedKeys { get; init; } = [];
     public List<PathKeyDef> PathKeys { get; init; } = [];
+    /// <summary>该组件全部用户配置文件（相对根目录），修复时原样保留。单一真源，须覆盖 ManagedKeys/PathKeys 的文件与模板-only 文件。</summary>
+    public string[] ConfigFiles { get; init; } = [];
 
     public string ExePath(RootContext root) => Path.Combine(root.RootPath, ExeRel.Replace('/', Path.DirectorySeparatorChar));
     public string DirPath(RootContext root) => Path.Combine(root.RootPath, DirName);
@@ -180,6 +197,7 @@ public static class Descriptors
             PrimaryPortKeyId = "mysql.port",
             AccountUser = "root",
             AccountPassword = "root",
+            ConfigFiles = ["mysql/my.ini"],
             ManagedKeys =
             [
                 new ManagedKeyDef
@@ -200,6 +218,7 @@ public static class Descriptors
                     Id = "mysql.port", ComponentId = "mysql", Label = "端口",
                     FileRel = "mysql/my.ini", Format = ConfigFormat.Ini, ConfigKey = "port",
                     Kind = "Port", Min = 1024, Max = 65535, AllOccurrences = true,
+                    SyncSections = ["mysqld", "client"],
                 },
             ],
             PathKeys =
@@ -224,6 +243,7 @@ public static class Descriptors
             StartupTimeoutSec = 30,
             DataRel = "data/redis",
             MainLogRel = "logs/redis.log",
+            ConfigFiles = ["redis/db.conf"],
             PrimaryPortKeyId = "redis.port",
             ManagedKeys =
             [
@@ -238,7 +258,7 @@ public static class Descriptors
                 {
                     Id = "redis.policy", ComponentId = "redis", Label = "淘汰策略",
                     FileRel = "redis/db.conf", Format = ConfigFormat.Redis, ConfigKey = "maxmemory-policy",
-                    Kind = "Enum", Options = ["allkeys-lru", "noeviction", "volatile-lru"],
+                    Kind = "Enum", Options = ["allkeys-lru", "volatile-lru", "allkeys-lfu", "volatile-lfu", "allkeys-random", "volatile-random", "volatile-ttl", "noeviction"],
                 },
                 new ManagedKeyDef
                 {
@@ -271,6 +291,7 @@ public static class Descriptors
             MainLogRel = "logs/rabbitmq/rabbit@localhost.log",
             LogDirRel = "logs/rabbitmq",
             Dependencies = ["erlang"],
+            ConfigFiles = ["rabbitmq/rabbitmq.conf", "rabbitmq/enabled_plugins", "rabbitmq/rabbitmq-env-conf.bat"],
             PrimaryPortKeyId = "rabbitmq.port",
             SecondaryPortKeyId = "rabbitmq.mgmt-port",
             AccountUser = "guest",
@@ -315,6 +336,7 @@ public static class Descriptors
             DataRel = "data/elasticsearch",
             MainLogRel = "logs/elasticsearch/console.out.log",
             LogDirRel = "logs/elasticsearch",
+            ConfigFiles = ["elasticsearch/config/elasticsearch.yml", "elasticsearch/config/jvm.options.d/heap.options"],
             PrimaryPortKeyId = "es.port",
             ManagedKeys =
             [

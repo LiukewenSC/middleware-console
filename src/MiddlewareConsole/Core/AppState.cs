@@ -29,9 +29,10 @@ public sealed class AppState
     {
         var path = StateFile(root);
         if (!File.Exists(path)) return new AppState();
+        var json = "";
         try
         {
-            var json = File.ReadAllText(path, Encoding.UTF8);
+            json = File.ReadAllText(path, Encoding.UTF8);
             var state = JsonSerializer.Deserialize<AppState>(json, JsonOptions);
             if (state is null) throw new JsonException("state.json 内容为空");
             if (state.Schema > CurrentSchema)
@@ -45,8 +46,38 @@ public sealed class AppState
         }
         catch (Exception ex)
         {
+            // 反序列化失败也可能是未来版本改了结构（如 components 类型变更）：
+            // 先嗅探 schema 数值，高于当前版本仍按 SchemaTooNew 保护，绝不覆盖。
+            var sniffed = SniffSchema(json);
+            if (sniffed is int schema && schema > CurrentSchema)
+            {
+                return new AppState
+                {
+                    Schema = schema,
+                    SchemaTooNew = true,
+                    CorruptReason = $"state.json schema={schema} 高于支持的 {CurrentSchema}（结构不兼容，已保护原文件）",
+                };
+            }
+            // 真损坏：留一份 .corrupt.bak 再让扫描重建，避免原文件无声消失无法排查。
+            try { File.Copy(path, path + ".corrupt.bak", overwrite: true); } catch { }
             return new AppState { IsCorrupt = true, CorruptReason = ex.Message };
         }
+    }
+
+    private static int? SniffSchema(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.NameEquals("schema") && prop.Value.TryGetInt32(out var v)) return v;
+            }
+        }
+        catch { }
+        return null;
     }
 
     public void Save(RootContext root)

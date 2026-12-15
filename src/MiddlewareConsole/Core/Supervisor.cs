@@ -37,6 +37,9 @@ public sealed class Supervisor
     private readonly Func<bool> _isReadOnly;
     private readonly Func<ComponentDescriptor, (InstallState State, string? Version)> _installInfo;
     private readonly Action? _beforeRefresh;
+    /// <summary>搬家前的旧根路径（AppEngine 在检测到 RootMoved 时设置），旧根下运行的自有进程据此认领以便停止。</summary>
+    public string? LegacyRootPath { get => _legacyRootPath; set => _legacyRootPath = value; }
+    private string? _legacyRootPath;
 
     private readonly Dictionary<string, SemaphoreSlim> _locks = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _opsGate = new();
@@ -73,6 +76,13 @@ public sealed class Supervisor
         }
     }
 
+    /// <summary>finally 中的刷新不能掩盖操作本身的成功/取消结果，失败只记日志。</summary>
+    private void RefreshQuietly()
+    {
+        try { Refresh(); }
+        catch (Exception ex) { _log.Warn($"刷新组件快照失败：{ex.Message}"); }
+    }
+
     public bool IsBusy(string id)
     {
         lock (_opsGate) return _ops.ContainsKey(id);
@@ -103,21 +113,23 @@ public sealed class Supervisor
     private string PidFile(ComponentDescriptor d) =>
         Path.Combine(_root.RunDir, d.Id == "es" ? "elasticsearch.pid" : $"{d.Id}.pid");
 
-    private readonly record struct PidInfo(int? Pid, int? Port);
+    private readonly record struct PidInfo(int? Pid, int? Port, long? StartTicks);
 
     private PidInfo ReadPidInfo(ComponentDescriptor d)
     {
         try
         {
             var f = PidFile(d);
-            if (!File.Exists(f)) return new PidInfo(null, null);
+            if (!File.Exists(f)) return new PidInfo(null, null, null);
             var tokens = File.ReadAllText(f)
                 .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             int? pid = tokens.Length > 0 && int.TryParse(tokens[0], out var p) ? p : null;
             int? port = tokens.Length > 1 && int.TryParse(tokens[1], out var pt) ? pt : null;
-            return new PidInfo(pid, port);
+            // 第三行启动时间（新写格式）；旧格式无此项时为 null 不做复用校验（向后兼容）。
+            long? startTicks = tokens.Length > 2 && long.TryParse(tokens[2], out var st) ? st : null;
+            return new PidInfo(pid, port, startTicks);
         }
-        catch { return new PidInfo(null, null); }
+        catch { return new PidInfo(null, null, null); }
     }
 
     private int? SavedPid(ComponentDescriptor d) => ReadPidInfo(d).Pid;
@@ -127,34 +139,43 @@ public sealed class Supervisor
         try
         {
             Directory.CreateDirectory(_root.RunDir);
-            var text = port is null ? $"{pid}\n" : $"{pid}\n{port.Value}\n";
-            File.WriteAllText(PidFile(d), text, Encoding.ASCII);
+            var startTicks = ProcessStartTicks(pid);
+            var text = $"{pid}\n{(port is null ? "" : port.Value + "\n")}{(startTicks is null ? "" : startTicks.Value + "\n")}";
+            // 原子写：崩溃/断电中途截断的 pid（如 1234 写成 12）会被解析为错误 PID。
+            AtomicFile.WriteText(PidFile(d), text, Encoding.ASCII);
         }
         catch { /* PID 文件仅用于端口改写后的归属跟踪与停止兜底 */ }
     }
 
-    private static bool IsProcessAlive(int pid)
-    {
-        try
-        {
-            using var p = Process.GetProcessById(pid);
-            return !p.HasExited;
-        }
-        catch { return false; }
-    }
+    private static bool IsProcessAlive(int pid) => Proc.IsAlive(pid);
 
     /// <summary>纯函数：判断监听进程是否属于本根目录安装的该组件（可单测）。</summary>
     public static bool IsOurProcess(ComponentDescriptor descriptor, RootContext root,
+        string? exePath, string? processName, bool pidFileMatches)
+        => IsOurProcess(descriptor, root, null, exePath, processName, pidFileMatches);
+
+    /// <summary>
+    /// 同上，并可认领“遗留根”（搬家前旧根路径）下的自有进程：整目录复制/改名后用新位置 exe 操作时，
+    /// 旧进程 exe 在旧根下，没有遗留根判定就既停不了也报不了运行中，会形成死锁。
+    /// </summary>
+    public static bool IsOurProcess(ComponentDescriptor descriptor, RootContext root, string? legacyRootPath,
         string? exePath, string? processName, bool pidFileMatches)
     {
         if (!string.IsNullOrWhiteSpace(exePath))
         {
             var dirs = new[] { descriptor.DirName }.Concat(descriptor.ExtraOwnerDirs);
             var normalizedExe = RootContext.Normalize(exePath);
-            foreach (var dir in dirs)
+            var bases = new List<string> { root.RootPath };
+            if (!string.IsNullOrWhiteSpace(legacyRootPath) &&
+                !RootContext.SamePath(legacyRootPath, root.RootPath))
+                bases.Add(legacyRootPath);
+            foreach (var basePath in bases)
             {
-                var prefix = RootContext.Normalize(Path.Combine(root.RootPath, dir)) + "\\";
-                if (normalizedExe.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+                foreach (var dir in dirs)
+                {
+                    var prefix = RootContext.Normalize(Path.Combine(basePath, dir)) + "\\";
+                    if (normalizedExe.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+                }
             }
             return false;
         }
@@ -163,38 +184,39 @@ public sealed class Supervisor
                descriptor.ProcessNames.Contains(processName, StringComparer.OrdinalIgnoreCase);
     }
 
+    /// <summary>实例侧归属判定：当前根 + 遗留根（搬家时由 AppEngine 设置）。</summary>
+    private bool IsOurs(ComponentDescriptor d, string? exePath, string? name, bool pidFileMatches) =>
+        IsOurProcess(d, _root, _legacyRootPath, exePath, name, pidFileMatches);
+
     private static (string? ExePath, string? Name, long? MemoryMB) InspectProcess(int pid)
+    {
+        string? path = null;
+        string? name = null;
+        long? mem = null;
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            try { path = p.MainModule?.FileName; } catch { }
+            try { name = p.ProcessName; } catch { }
+            try { mem = p.WorkingSet64 / (1024 * 1024); } catch { }
+            return (path, name, mem);
+        }
+        catch { return (path, name, mem); }
+    }
+
+    /// <summary>进程启动时间（UTC ticks），PID 文件据此防 PID 复用；读不到返回 null。</summary>
+    private static long? ProcessStartTicks(int pid)
     {
         try
         {
             using var p = Process.GetProcessById(pid);
-            string? path = null;
-            try { path = p.MainModule?.FileName; } catch { }
-            return (path, p.ProcessName, p.WorkingSet64 / (1024 * 1024));
+            return p.StartTime.ToUniversalTime().Ticks;
         }
-        catch { return (null, null, null); }
+        catch { return null; }
     }
 
-    private List<int> FindOwnedProcesses(ComponentDescriptor d)
-    {
-        var result = new List<int>();
-        foreach (var name in d.ProcessNames.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            foreach (var p in Process.GetProcessesByName(name))
-            {
-                try
-                {
-                    var path = p.MainModule?.FileName;
-                    if (string.IsNullOrEmpty(path)) continue;
-                    if (!IsOurProcess(d, _root, path, p.ProcessName, false)) continue;
-                    result.Add(p.Id);
-                }
-                catch { /* 进程已退出或无权限读取模块路径 */ }
-                finally { p.Dispose(); }
-            }
-        }
-        return result;
-    }
+    private List<int> FindOwnedProcesses(ComponentDescriptor d) =>
+        Proc.FindOwnedPids(d, _root, _legacyRootPath);
 
     /// <summary>
     /// 组件自身所有进程的工作集合计（不只端口占用进程）：
@@ -202,23 +224,19 @@ public sealed class Supervisor
     /// </summary>
     private long? ComponentMemoryMB(ComponentDescriptor d)
     {
+        var pids = FindOwnedProcesses(d);
+        if (pids.Count == 0) return null;
         long total = 0;
         var any = false;
-        foreach (var name in d.ProcessNames)
+        foreach (var pid in pids)
         {
-            foreach (var p in Process.GetProcessesByName(name))
+            try
             {
-                try
-                {
-                    var path = p.MainModule?.FileName;
-                    if (string.IsNullOrEmpty(path)) continue;
-                    if (!IsOurProcess(d, _root, path, p.ProcessName, false)) continue;
-                    total += p.WorkingSet64 / (1024 * 1024);
-                    any = true;
-                }
-                catch { /* 进程已退出或无权限读取模块路径 */ }
-                finally { p.Dispose(); }
+                using var p = Process.GetProcessById(pid);
+                total += p.WorkingSet64 / (1024 * 1024);
+                any = true;
             }
+            catch { /* 进程刚退出 */ }
         }
         return any ? total : null;
     }
@@ -238,6 +256,14 @@ public sealed class Supervisor
         return owned.Min();
     }
 
+    /// <summary>名称扫描多候选时挑归属进程：优先拥有监听端口的候选，没有时取第一个。</summary>
+    public static int PickOwnedCandidate(IReadOnlyList<int> candidates, Func<int, bool> ownsListener)
+    {
+        foreach (var candidate in candidates)
+            if (ownsListener(candidate)) return candidate;
+        return candidates[0];
+    }
+
     /// <summary>
     /// 解析本根目录组件当前真实运行进程：优先 PID 文件，其次配置端口监听者，最后按程序路径兜底。
     /// 配置端口在运行中被改掉时仍能定位旧进程，避免组件“丢失”或停止误报成功。
@@ -252,11 +278,13 @@ public sealed class Supervisor
         mem = null;
         var info = ReadPidInfo(d);
 
-        if (info.Pid is int saved && IsProcessAlive(saved))
+        if (info.Pid is int saved && IsProcessAlive(saved) &&
+            // PID 文件带启动时间时必须核对，防进程退出后 PID 被无关同名进程复用被误认成本组件。
+            (info.StartTicks is not long expectedStart || ProcessStartTicks(saved) == expectedStart))
         {
             var (exe, name, memory) = InspectProcess(saved);
             if ((exe is not null || name is not null) &&
-                IsOurProcess(d, _root, exe, name, pidFileMatches: true))
+                IsOurs(d, exe, name, pidFileMatches: true))
             {
                 pid = saved;
                 procName = name;
@@ -269,7 +297,7 @@ public sealed class Supervisor
         if (configuredPort is int cp && listeners.TryGetValue(cp, out var ownerPid))
         {
             var (exe, name, memory) = InspectProcess(ownerPid);
-            if (IsOurProcess(d, _root, exe, name, pidFileMatches: info.Pid == ownerPid))
+            if (IsOurs(d, exe, name, pidFileMatches: info.Pid == ownerPid))
             {
                 pid = ownerPid;
                 procName = name;
@@ -284,7 +312,9 @@ public sealed class Supervisor
             var found = FindOwnedProcesses(d);
             if (found.Count > 0)
             {
-                var foundPid = found[0];
+                // 多候选时优先监听者（如 ES 服务端 java 而非启动器、Rabbit 服务端 erl 而非 werl 包装）。
+                var foundPid = PickOwnedCandidate(found,
+                    candidate => ListenerPortForPid(candidate, info.Port, configuredPort, listeners) is not null);
                 var (exe, name, memory) = InspectProcess(foundPid);
                 pid = foundPid;
                 procName = name;
@@ -307,7 +337,15 @@ public sealed class Supervisor
 
         foreach (var d in Descriptors.Services)
         {
-            var (install, version) = _installInfo(d);
+            InstallState install;
+            string? version;
+            try { (install, version) = _installInfo(d); }
+            catch (Exception ex)
+            {
+                _log.Warn($"获取 {d.Name} 安装信息失败：{ex.Message}");
+                install = InstallState.VersionUnknown;
+                version = null;
+            }
             var configuredPort = _config.GetPort(d.Id);
             RuntimeState runtime;
             string message;
@@ -367,12 +405,29 @@ public sealed class Supervisor
                 pid, procName, mem, message, IsBusy: false));
         }
 
-        SnapshotsChanged?.Invoke(snapshots.ToArray());
+        try { SnapshotsChanged?.Invoke(snapshots.ToArray()); }
+        catch (Exception ex) { _log.Warn($"快照变更事件处理失败：{ex.Message}"); }
         return snapshots;
     }
 
-    public ComponentSnapshot SnapshotOf(string id) =>
-        Refresh().First(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+    /// <summary>服务组件走 Refresh 快照；非服务组件（如 erlang 依赖）合成快照，避免查无此项抛异常。</summary>
+    public ComponentSnapshot SnapshotOf(string id)
+    {
+        var hit = Refresh().FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (hit is not null) return hit;
+        var d = Descriptors.ById(id) ?? throw new ArgumentException($"未知组件 {id}");
+        InstallState install;
+        string? version;
+        try { (install, version) = _installInfo(d); }
+        catch { install = File.Exists(d.ExePath(_root)) ? InstallState.VersionUnknown : InstallState.NotInstalled; version = null; }
+        var listeners = TcpTable.GetListeners();
+        var running = TryResolveOwnedProcess(d, null, listeners, includeNameScan: true,
+            out var pid, out _, out var procName, out var mem);
+        return new ComponentSnapshot(d.Id, d.Name, install,
+            running ? RuntimeState.Running : RuntimeState.Stopped, version, null,
+            running ? pid : null, procName, mem, running ? "运行中" : install == InstallState.NotInstalled ? "未安装" : "已停止",
+            IsBusy: false);
+    }
 
     // ------------------------------------------------------------ 健康检查
 
@@ -410,8 +465,9 @@ public sealed class Supervisor
                 case HealthKind.ElasticHealth:
                 {
                     if (_config.GetPort(d.Id) is not int port) return false;
+                    // 服务端等待必须短于客户端 5 秒超时，否则每次轮询都在边界竞态下被自己掐断。
                     using var resp = await Http.GetAsync(
-                        $"http://127.0.0.1:{port}/_cluster/health?wait_for_status=yellow&timeout=5s", ct);
+                        $"http://127.0.0.1:{port}/_cluster/health?wait_for_status=yellow&timeout=2s", ct);
                     if (!resp.IsSuccessStatusCode) return false;
                     var json = await resp.Content.ReadAsStringAsync(ct);
                     using var doc = JsonDocument.Parse(json);
@@ -428,6 +484,19 @@ public sealed class Supervisor
 
     // ------------------------------------------------------------ 启动
 
+    /// <summary>解析 env-conf 中的节点名，兼容 set "RABBITMQ_NODENAME=..." 与无引号两种写法。</summary>
+    internal static string? ParseRabbitNodeName(IEnumerable<string> lines)
+    {
+        foreach (var line in lines)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(line,
+                @"RABBITMQ_NODENAME=(?<v>[^\s""]+)",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (m.Success) return m.Groups["v"].Value.Trim();
+        }
+        return null;
+    }
+
     /// <summary>从 env-conf 读取当前运行时的 RabbitMQ 节点名。</summary>
     private string RabbitNodeName()
     {
@@ -436,13 +505,8 @@ public sealed class Supervisor
             var env = Path.Combine(_root.RootPath, "rabbitmq", "rabbitmq-env-conf.bat");
             if (File.Exists(env))
             {
-                foreach (var line in File.ReadAllLines(env))
-                {
-                    var m = System.Text.RegularExpressions.Regex.Match(line,
-                        @"^\s*set\s+RABBITMQ_NODENAME=(\S+)",
-                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                    if (m.Success) return m.Groups[1].Value.Trim();
-                }
+                var parsed = ParseRabbitNodeName(File.ReadAllLines(env));
+                if (parsed is not null) return parsed;
             }
         }
         catch { }
@@ -460,8 +524,11 @@ public sealed class Supervisor
         var node = RabbitNodeName();
         var local = node.Split('@')[0];
         var erlangHome = Path.Combine(_root.RootPath, "erlang");
-        if (!Directory.Exists(erlangHome)) return;
-        var epmd = Directory.EnumerateFiles(erlangHome, "epmd.exe", SearchOption.AllDirectories).FirstOrDefault();
+        if (!File.Exists(Path.Combine(erlangHome, "bin", "erl.exe")))
+            throw new SupervisorException("Erlang 运行时不存在（erlang\\bin\\erl.exe 缺失），请先执行 MiddlewareConsole.exe install rabbitmq 安装依赖，或执行 repair rabbitmq");
+        string? epmd;
+        try { epmd = Directory.EnumerateFiles(erlangHome, "epmd.exe", SearchOption.AllDirectories).FirstOrDefault(); }
+        catch { return; /* 预检只是优化：枚举失败按未检出继续启动，不因它阻断 */ }
         if (epmd is null) return;
 
         var (code, output) = await Proc.RunAsync(Proc.Hidden(epmd, ["-names"]), 10000, ct);
@@ -479,16 +546,51 @@ public sealed class Supervisor
         }
     }
 
-    private string CookieValue()
+    /// <summary>cookie 合法字符集：会拼进 .bat 的 set 行，引号/百分号/非 ASCII 会破坏脚本或与节点失配。</summary>
+    internal static bool IsValidErlangCookie(string cookie) =>
+        System.Text.RegularExpressions.Regex.IsMatch(cookie, "^[A-Za-z0-9_.@-]+$");
+
+    private static string ValidatedCookie(string cookie, string source)
+    {
+        if (!IsValidErlangCookie(cookie))
+            throw new SupervisorException(
+                $"Erlang cookie 不合法（来源 {source}）：内容含引号、% 或非 ASCII 字符等不支持的字符，请修正该文件后重试。");
+        return cookie;
+    }
+
+    internal string CookieValue()
     {
         var dir = Path.Combine(_root.AppDir, "erlang-cookie");
-        Directory.CreateDirectory(dir);
         var file = Path.Combine(dir, ".erlang.cookie");
         if (File.Exists(file))
         {
             var existing = File.ReadAllText(file).Trim();
-            if (existing.Length > 0) return existing;
+            if (existing.Length > 0) return ValidatedCookie(existing, file);
         }
+        // 接管的旧安装：节点是用 %USERPROFILE%\.erlang.cookie 启动的（Erlang 按环境变量找），
+        // 根内文件不存在时先把它当真值采用（停止路径尤其不能凭空生成新 cookie 去碰用旧 cookie 运行的节点）。
+        // 注意 GetFolderPath(UserProfile) 走已知文件夹注册表并不读 USERPROFILE 环境变量，必须直读环境变量。
+        var userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+        if (string.IsNullOrWhiteSpace(userProfile))
+            userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var legacy = Path.Combine(userProfile, ".erlang.cookie");
+        if (File.Exists(legacy))
+        {
+            var legacyCookie = File.ReadAllText(legacy).Trim();
+            if (legacyCookie.Length > 0)
+            {
+                ValidatedCookie(legacyCookie, legacy);
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllText(file, legacyCookie, Encoding.ASCII);
+                }
+                catch { /* 采用失败不阻断本次启停，返回值仍按旧 cookie */ }
+                _log.Info($"Erlang cookie：根内文件缺失，已采用用户目录的旧 cookie 并收敛到 {file}");
+                return legacyCookie;
+            }
+        }
+        Directory.CreateDirectory(dir);
         var cookie = "DBDEV-" + Guid.NewGuid().ToString("N");
         File.WriteAllText(file, cookie, Encoding.ASCII);
         return cookie;
@@ -496,43 +598,20 @@ public sealed class Supervisor
 
     public string ErlangCookieFile => Path.Combine(_root.AppDir, "erlang-cookie", ".erlang.cookie");
 
-    private string WriteRabbitLaunchCmd()
+    /// <summary>统一启动脚本写入：文件名 {id}-launch.cmd（es 除外沿用 es-launch.cmd），原子写防半截脚本。</summary>
+    private string WriteLaunchCmd(ComponentDescriptor d)
     {
-        var logDir = Path.Combine(_root.LogsDir, "rabbitmq");
+        var logDir = d.Id switch
+        {
+            "rabbitmq" => Path.Combine(_root.LogsDir, "rabbitmq"),
+            "es" => Path.Combine(_root.LogsDir, "elasticsearch"),
+            _ => _root.LogsDir,
+        };
         Directory.CreateDirectory(logDir);
-        var launcher = Path.Combine(_root.RunDir, "rabbitmq-launch.cmd");
-        File.WriteAllText(launcher,
-            LaunchScripts.Build(Descriptors.ById("rabbitmq")!, _root, CookieValue()), Encoding.ASCII);
-        return launcher;
-    }
-
-    private string WriteEsLaunchCmd()
-    {
-        var logDir = Path.Combine(_root.LogsDir, "elasticsearch");
-        Directory.CreateDirectory(logDir);
-        var launcher = Path.Combine(_root.RunDir, "es-launch.cmd");
-        File.WriteAllText(launcher,
-            LaunchScripts.Build(Descriptors.ById("es")!, _root), Encoding.ASCII);
-        return launcher;
-    }
-
-    private string WriteMysqlLaunchCmd()
-    {
-        var logDir = _root.LogsDir;
-        Directory.CreateDirectory(logDir);
-        var launcher = Path.Combine(_root.RunDir, "mysql-launch.cmd");
-        File.WriteAllText(launcher,
-            LaunchScripts.Build(Descriptors.ById("mysql")!, _root), Encoding.ASCII);
-        return launcher;
-    }
-
-    private string WriteRedisLaunchCmd()
-    {
-        var logDir = _root.LogsDir;
-        Directory.CreateDirectory(logDir);
-        var launcher = Path.Combine(_root.RunDir, "redis-launch.cmd");
-        File.WriteAllText(launcher,
-            LaunchScripts.Build(Descriptors.ById("redis")!, _root), Encoding.ASCII);
+        Directory.CreateDirectory(_root.RunDir);
+        var launcher = Path.Combine(_root.RunDir, d.Id == "es" ? "es-launch.cmd" : $"{d.Id}-launch.cmd");
+        AtomicFile.WriteText(launcher,
+            LaunchScripts.Build(d, _root, d.Id == "rabbitmq" ? CookieValue() : ""), Encoding.ASCII);
         return launcher;
     }
 
@@ -542,18 +621,18 @@ public sealed class Supervisor
         {
             case StartKind.DirectExe when d.Id == "mysql":
             {
-                var launcher = WriteMysqlLaunchCmd();
+                var launcher = WriteLaunchCmd(d);
                 return Proc.StartDetached(ComSpec(), ["/c", launcher], d.DirPath(_root));
             }
             case StartKind.DirectExe when d.Id == "redis":
             {
                 // MSYS2 构建只认相对配置路径，工作目录必须是 redis\。
-                var launcher = WriteRedisLaunchCmd();
+                var launcher = WriteLaunchCmd(d);
                 return Proc.StartDetached(ComSpec(), ["/c", launcher], d.DirPath(_root));
             }
             case StartKind.RabbitLaunchCmd:
             {
-                var launcher = WriteRabbitLaunchCmd();
+                var launcher = WriteLaunchCmd(d);
                 // 不要把 CWD 设在 rabbitmq\：RabbitMQ 启动的 epmd 会常驻并继承这个 CWD，
                 // 导致以后无法删除/替换 rabbitmq 程序目录。启动器内部用 %~dp0 相对路径。
                 return Proc.StartDetached(ComSpec(), ["/c", launcher], _root.RootPath);
@@ -562,7 +641,7 @@ public sealed class Supervisor
             {
                 // ES 的 GC 日志相对 ES_HOME 写 logs/gc.log，启动前确保目录存在。
                 Directory.CreateDirectory(Path.Combine(d.DirPath(_root), "logs"));
-                var launcher = WriteEsLaunchCmd();
+                var launcher = WriteLaunchCmd(d);
                 return Proc.StartDetached(ComSpec(), ["/c", launcher], d.DirPath(_root));
             }
             default:
@@ -585,31 +664,49 @@ public sealed class Supervisor
         await Task.Delay(300, CancellationToken.None);
     }
 
-    /// <summary>启动取消/超时清理：杀掉启动器进程树及本根目录下该组件的残留进程，并清理 PID 文件。</summary>
-    private async Task AbortStartAsync(ComponentDescriptor d, int? launchedPid)
+    /// <summary>
+    /// 启动取消/超时清理：杀掉启动器进程树及本根目录下该组件的残留进程，并清理 PID 文件。
+    /// 启动前已存在的自有进程（基线）绝不进处决名单：它们是先前健康运行的实例。
+    /// </summary>
+    private async Task AbortStartAsync(ComponentDescriptor d, int? launchedPid, IReadOnlyCollection<int>? excludePids = null)
     {
+        bool Excluded(int pid) => excludePids is not null && excludePids.Contains(pid);
         var pids = new HashSet<int>();
-        if (launchedPid is int lp) pids.Add(lp);
-        foreach (var owned in FindOwnedProcesses(d)) pids.Add(owned);
+        if (launchedPid is int lp && !Excluded(lp)) pids.Add(lp);
+        foreach (var owned in FindOwnedProcesses(d))
+            if (!Excluded(owned)) pids.Add(owned);
         var configuredPort = _config.GetPort(d.Id);
         if (configuredPort is int port)
         {
             var listeners = TcpTable.GetListeners();
-            if (listeners.TryGetValue(port, out var owner))
+            if (listeners.TryGetValue(port, out var owner) && !Excluded(owner))
             {
                 var (exe, name, _) = InspectProcess(owner);
-                if (IsOurProcess(d, _root, exe, name, SavedPid(d) == owner)) pids.Add(owner);
+                if (IsOurs(d, exe, name, SavedPid(d) == owner)) pids.Add(owner);
             }
         }
 
         foreach (var pid in pids)
             await ForceKillTreeAsync(pid);
 
-        // 再扫一次残留的组件进程（例如启动器先退出、子进程仍在）。
+        // 再扫一次残留的组件进程（例如启动器先退出、子进程仍在），同样排除基线。
         foreach (var owned in FindOwnedProcesses(d))
-            await ForceKillTreeAsync(owned);
+            if (!Excluded(owned)) await ForceKillTreeAsync(owned);
 
         try { File.Delete(PidFile(d)); } catch { }
+    }
+
+    /// <summary>健康探针通过时端口归属校验：监听者必须能认作本次启动的实例，防外来实例被冒认随后被 Stop。</summary>
+    private bool IsHealthOwnerOurs(ComponentDescriptor d, int ownerPid, int launchedPid, DateTime launchStartUtc)
+    {
+        if (ownerPid == launchedPid) return true;
+        var (exe, name, _) = InspectProcess(ownerPid);
+        if (!string.IsNullOrWhiteSpace(exe))
+            return IsOurs(d, exe, name, pidFileMatches: false);
+        // 路径不可读时退化为：同名进程且启动时间不早于本次启动（容差对齐 MySQL 父子进程处理）。
+        if (name is null || !d.ProcessNames.Contains(name, StringComparer.OrdinalIgnoreCase)) return false;
+        var startTicks = ProcessStartTicks(ownerPid);
+        return startTicks is long t && t >= launchStartUtc.AddSeconds(-2).Ticks;
     }
 
     public Task StartAsync(string id, IProgress<OperationProgress>? progress = null, CancellationToken ct = default)
@@ -625,7 +722,7 @@ public sealed class Supervisor
         var gateAcquired = false;
         if (!gateHeld)
         {
-            if (!CrossProcessGate.TryEnterComponent(id))
+            if (!CrossProcessGate.TryEnterComponent(_root.RootPath, id))
                 throw new SupervisorException($"{d.Name} 正在由另一个进程操作，请稍候");
             gateAcquired = true;
         }
@@ -636,18 +733,38 @@ public sealed class Supervisor
         }
         catch
         {
-            if (gateAcquired) CrossProcessGate.ExitComponent(id);
+            if (gateAcquired) CrossProcessGate.ExitComponent(_root.RootPath, id);
             throw;
         }
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         int? launchedPid = null;
+        DateTime? launcherDeadSince = null;
+        var baselineOwned = new HashSet<int>();
         try
         {
-            if (_isReadOnly()) throw new SupervisorException("当前为只读模式（路径待修复或状态文件版本过高），不能启动组件");
+            // 先在 SetOp 之前取快照与基线进程（此后 SnapshotOf 会被 Starting 短路），
+            // 并尽早置 busy：epmd 预检等前置步骤耗时期间面板也要显示启动中且可取消。
             var snap = SnapshotOf(id);
+            baselineOwned = FindOwnedProcesses(d).ToHashSet();
+            SetOp(id, RuntimeState.Starting, cts);
+            if (_isReadOnly()) throw new SupervisorException("当前为只读模式（路径待修复或状态文件版本过高），不能启动组件");
             if (snap.Runtime == RuntimeState.PortConflict)
                 throw new SupervisorException($"{d.Name} 端口 {snap.Port} 被 {snap.ProcessName} (PID {snap.Pid}) 占用");
             if (snap.Runtime == RuntimeState.Running) return;
+            if (baselineOwned.Count > 0)
+            {
+                // PID 文件丢失且配置端口被外部改过时 Refresh（不含名称扫描）会漏检先前实例：
+                // 名称扫描找到自有进程就认作已运行，绝不拉起第二个实例再在清理时误杀它。
+                var listeners0 = TcpTable.GetListeners();
+                var saved0 = ReadPidInfo(d);
+                var configuredPort0 = _config.GetPort(id);
+                var picked = PickOwnedCandidate(baselineOwned.ToList(),
+                    cand => ListenerPortForPid(cand, saved0.Port, configuredPort0, listeners0) is not null);
+                WritePidInfo(d, picked, ListenerPortForPid(picked, saved0.Port, configuredPort0, listeners0) ?? configuredPort0);
+                progress?.Report(new OperationProgress(id, "running", $"{d.Name} 已在运行", 100));
+                _log.Info($"{d.Name} 启动：检测到已运行的自有进程（PID {picked}），直接接管");
+                return;
+            }
             if (!File.Exists(d.ExePath(_root)))
                 throw new SupervisorException($"{d.Name} 未安装");
 
@@ -662,9 +779,9 @@ public sealed class Supervisor
             await EnsureRabbitNodeAvailableAsync(d, cts.Token);
 
             cts.Token.ThrowIfCancellationRequested();
-            SetOp(id, RuntimeState.Starting, cts);
             progress?.Report(new OperationProgress(id, "starting", $"正在启动 {d.Name}..."));
             _log.Info($"启动 {d.Name}");
+            var launchStartUtc = DateTime.UtcNow;
             launchedPid = Launch(d);
 
             var deadline = DateTime.UtcNow.AddSeconds(d.StartupTimeoutSec);
@@ -677,24 +794,45 @@ public sealed class Supervisor
                     var owner = port is int p ? TcpTable.PortOwner(p) : null;
                     if (owner is null && _config.GetSecondaryPort(id) is int sp)
                         owner = TcpTable.PortOwner(sp);
-                    if (owner is not null) WritePidInfo(d, owner.Value, port);
+                    if (owner is null)
+                    {
+                        // 监听表项还没刷出来：下一轮再判，不把来历不明的成功登记为启动成功。
+                        await Task.Delay(500, cts.Token);
+                        continue;
+                    }
+                    if (!IsHealthOwnerOurs(d, owner.Value, launchedPid.Value, launchStartUtc))
+                    {
+                        await AbortStartAsync(d, launchedPid, baselineOwned);
+                        throw new SupervisorException(
+                            $"{d.Name} 启动失败：端口 {port?.ToString() ?? "-"} 的监听者（PID {owner}）不是本次启动的实例，疑似被其他实例抢占，已中止以免误认");
+                    }
+                    WritePidInfo(d, owner.Value, port);
                     progress?.Report(new OperationProgress(id, "running", $"{d.Name} 已启动", 100));
                     _log.Info($"{d.Name} 启动成功");
                     return;
                 }
+                // 启动器秒退且无自有进程出现时快速失败，不必等满 120/180 秒（mysqld 父子、Rabbit werl 等
+                // 情况都有自有进程在场，不会误判）。
+                if (launchedPid is int lp && !IsProcessAlive(lp) &&
+                    FindOwnedProcesses(d).All(baselineOwned.Contains))
+                {
+                    launcherDeadSince ??= DateTime.UtcNow;
+                    if (DateTime.UtcNow - launcherDeadSince.Value > TimeSpan.FromSeconds(5)) break;
+                }
+                else launcherDeadSince = null;
                 await Task.Delay(1000, cts.Token);
             }
 
             var tail = LogTail(d);
             _log.Warn($"{d.Name} 启动超时。{tail}");
-            await AbortStartAsync(d, launchedPid);
+            await AbortStartAsync(d, launchedPid, baselineOwned);
             throw new SupervisorException($"{d.Name} 启动超时（{d.StartupTimeoutSec} 秒未就绪）。日志：{d.MainLogPath(_root)}\r\n{tail}");
         }
         catch (OperationCanceledException)
         {
             if (launchedPid is not null)
             {
-                try { await AbortStartAsync(d, launchedPid); } catch { }
+                try { await AbortStartAsync(d, launchedPid, baselineOwned); } catch { }
             }
             _log.Info($"{d.Name} 启动已取消");
             throw new OperationCanceledException($"{d.Name} 启动已取消", cts.Token);
@@ -703,8 +841,8 @@ public sealed class Supervisor
         {
             ClearOp(id);
             sem.Release();
-            if (gateAcquired) CrossProcessGate.ExitComponent(id);
-            Refresh();
+            if (gateAcquired) CrossProcessGate.ExitComponent(_root.RootPath, id);
+            RefreshQuietly();
         }
     }
 
@@ -723,7 +861,7 @@ public sealed class Supervisor
         var gateAcquired = false;
         if (!gateHeld)
         {
-            if (!CrossProcessGate.TryEnterComponent(id))
+            if (!CrossProcessGate.TryEnterComponent(_root.RootPath, id))
                 throw new SupervisorException($"{d.Name} 正在由另一个进程操作，请稍候");
             gateAcquired = true;
         }
@@ -734,7 +872,7 @@ public sealed class Supervisor
         }
         catch
         {
-            if (gateAcquired) CrossProcessGate.ExitComponent(id);
+            if (gateAcquired) CrossProcessGate.ExitComponent(_root.RootPath, id);
             throw;
         }
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -753,8 +891,8 @@ public sealed class Supervisor
         {
             ClearOp(id);
             sem.Release();
-            if (gateAcquired) CrossProcessGate.ExitComponent(id);
-            Refresh();
+            if (gateAcquired) CrossProcessGate.ExitComponent(_root.RootPath, id);
+            RefreshQuietly();
         }
     }
 
@@ -770,7 +908,7 @@ public sealed class Supervisor
             if (configuredPort is int cp && listeners.TryGetValue(cp, out var extPid))
             {
                 var (exe, name, _) = InspectProcess(extPid);
-                if (!IsOurProcess(d, _root, exe, name, SavedPid(d) == extPid))
+                if (!IsOurs(d, exe, name, SavedPid(d) == extPid))
                     throw new SupervisorException($"{d.Name} 端口 {cp} 被外部进程占用，拒绝停止");
             }
             try { File.Delete(PidFile(d)); } catch { }
@@ -788,16 +926,18 @@ public sealed class Supervisor
                 {
                     gracefulIssued = true;
                     var exe = Path.Combine(d.DirPath(_root), "bin", "mysqladmin.exe");
-                    await Proc.RunAsync(Proc.Hidden(exe,
+                    var (code, output) = await Proc.RunAsync(Proc.Hidden(exe,
                         ["--protocol=tcp", "-h", "127.0.0.1", "-P", mysqlPort.ToString(), "-u", d.AccountUser, $"-p{d.AccountPassword}", "shutdown"]), 30000, ct);
+                    EnsureGracefulStopWorked(d, code, output, "mysqladmin shutdown");
                     break;
                 }
                 case StopKind.RedisCli when port is int redisPort:
                 {
                     gracefulIssued = true;
                     var exe = Path.Combine(d.DirPath(_root), "redis-cli.exe");
-                    await Proc.RunAsync(Proc.Hidden(exe,
+                    var (code, output) = await Proc.RunAsync(Proc.Hidden(exe,
                         ["-h", "127.0.0.1", "-p", redisPort.ToString(), "shutdown"]), 30000, ct);
+                    EnsureGracefulStopWorked(d, code, output, "redis-cli shutdown");
                     break;
                 }
                 case StopKind.MysqlAdmin:
@@ -813,7 +953,8 @@ public sealed class Supervisor
                     psi.Environment["RABBITMQ_BASE"] = Path.Combine(_root.DataDir, "rabbitmq");
                     psi.Environment["RABBITMQ_CONF_ENV_FILE"] = Path.Combine(d.DirPath(_root), "rabbitmq-env-conf.bat");
                     psi.Environment["RABBITMQ_ERLANG_COOKIE"] = CookieValue();
-                    await Proc.RunAsync(psi, 60000, ct);
+                    var (code, output) = await Proc.RunAsync(psi, 60000, ct);
+                    EnsureGracefulStopWorked(d, code, output, "rabbitmqctl stop");
                     break;
                 }
                 case StopKind.TaskKillTree:
@@ -833,6 +974,7 @@ public sealed class Supervisor
             }
         }
         catch (OperationCanceledException) { throw; }
+        catch (SupervisorException) { throw; }
         catch (Exception ex) { _log.Warn($"停止 {d.Name} 命令异常：{ex.Message}"); }
 
         ct.ThrowIfCancellationRequested();
@@ -843,7 +985,8 @@ public sealed class Supervisor
         else
         {
             var deadline = DateTime.UtcNow.AddSeconds(25);
-            while (DateTime.UtcNow < deadline && port is int p && TcpTable.PortOwner(p) is not null)
+            // 只等自有进程释放端口：期间外来进程抢了端口不该让 Stop 白等满 25 秒。
+            while (DateTime.UtcNow < deadline && port is int p && TcpTable.PortOwner(p) == ownerPid)
                 await Task.Delay(500, ct);
 
             // 端口释放不等于进程退出：MySQL 关闭时要等文件句柄真正释放，否则紧接着的重启会报 ibdata1 must be writable。
@@ -852,7 +995,7 @@ public sealed class Supervisor
             if (IsProcessAlive(ownerPid))
             {
                 var (p2, n2, _) = InspectProcess(ownerPid);
-                if (IsOurProcess(d, _root, p2, n2, SavedPid(d) == ownerPid))
+                if (IsOurs(d, p2, n2, SavedPid(d) == ownerPid))
                 {
                     await Proc.RunAsync(Proc.Hidden(taskkill,
                         ["/PID", ownerPid.ToString(), "/T", "/F"]), 30000, CancellationToken.None);
@@ -873,19 +1016,50 @@ public sealed class Supervisor
         if (IsProcessAlive(ownerPid))
         {
             var (p5, n5, _) = InspectProcess(ownerPid);
-            if (IsOurProcess(d, _root, p5, n5, pidFileMatches: true))
+            if (IsOurs(d, p5, n5, pidFileMatches: true))
                 throw new SupervisorException($"{d.Name} 停止失败，进程 PID {ownerPid} 仍在运行");
         }
 
         if (port is int p6 && TcpTable.PortOwner(p6) is int stillOwner)
         {
             var (p7, n7, _) = InspectProcess(stillOwner);
-            if (IsOurProcess(d, _root, p7, n7, SavedPid(d) == stillOwner))
+            if (IsOurs(d, p7, n7, SavedPid(d) == stillOwner))
                 throw new SupervisorException($"{d.Name} 停止失败，端口 {p6} 仍被占用");
+        }
+
+        // 残留清扫：主进程已退但兄弟进程（ES 启动器 JVM、Rabbit werl 等）还活着时不能报告已停止。
+        {
+            var residualDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < residualDeadline)
+            {
+                var residuals = FindOwnedProcesses(d).Where(pid => pid != ownerPid).ToList();
+                if (residuals.Count == 0) break;
+                await Task.Delay(300, ct);
+            }
+            var remaining = FindOwnedProcesses(d).Where(pid => pid != ownerPid).ToList();
+            if (remaining.Count > 0)
+                throw new SupervisorException(
+                    $"{d.Name} 停止失败：主进程已退出，但仍有残留自有进程（PID {string.Join(",", remaining)}），请再次执行停止");
         }
 
         try { File.Delete(PidFile(d)); } catch { }
         if (!quiet) _log.Info($"{d.Name} 已停止");
+    }
+
+    /// <summary>
+    /// 优雅停止命令（mysqladmin/redis-cli/rabbitmqctl shutdown）退出码必须为 0：
+    /// 密码/cookie 错误时命令非零退出，继续往下走会强杀健康进程。失败抛错并保留 PID 文件供重试。
+    /// </summary>
+    private void EnsureGracefulStopWorked(ComponentDescriptor d, int? code, string output, string tool)
+    {
+        if (code == 0) return;
+        var tail = output.Trim();
+        if (tail.Length > 400) tail = tail[^400..];
+        _log.Warn($"停止 {d.Name} 的 {tool} 返回退出码 {code?.ToString() ?? "超时"}：{tail}");
+        throw new SupervisorException(
+            $"{d.Name} 停止命令未生效（{tool} 退出码 {code?.ToString() ?? "超时"}），已中止强制终止以免误杀健康进程。\r\n" +
+            (tail.Length > 0 ? tail + "\r\n" : "") +
+            "请检查组件账号/cookie 配置后重试停止。");
     }
 
     private static async Task WaitProcessExitAsync(int pid, TimeSpan timeout, CancellationToken ct)
@@ -906,78 +1080,78 @@ public sealed class Supervisor
 
     public async Task RestartAsync(string id, IProgress<OperationProgress>? progress = null, CancellationToken ct = default)
     {
-        await StopAsync(id, progress, ct);
-        await StartAsync(id, progress, ct);
+        var d = Descriptors.ById(id) ?? throw new ArgumentException($"未知组件 {id}");
+        // 持跨进程门跨越停→启全程，别的进程不能在间隙里插入安装/启动（进程内信号量仍由每次_core 取得）。
+        if (!CrossProcessGate.TryEnterComponent(_root.RootPath, id))
+            throw new SupervisorException($"{d.Name} 正在由另一个进程操作，请稍候");
+        try
+        {
+            await StopHeldAsync(id, progress, ct);
+            await StartHeldAsync(id, progress, ct);
+        }
+        finally
+        {
+            CrossProcessGate.ExitComponent(_root.RootPath, id);
+        }
     }
 
     // ------------------------------------------------------------ 全部启停
 
-    public async Task<IReadOnlyList<(string Id, bool Ok, string Message)>> StartAllAsync(
+    public Task<IReadOnlyList<(string Id, bool Ok, string Message)>> StartAllAsync(
         IProgress<OperationProgress>? progress = null, CancellationToken ct = default,
         IReadOnlyCollection<string>? skipIds = null)
+        => RunSequentialAsync(Descriptors.StartOrder, "全部启动中", "已启动", skipIds, async id =>
+        {
+            var d = Descriptors.ById(id)!;
+            if (!File.Exists(d.ExePath(_root))) return "未安装";
+            await StartAsync(id, progress, ct);
+            return null;
+        }, ct);
+
+    public Task<IReadOnlyList<(string Id, bool Ok, string Message)>> StopAllAsync(
+        IProgress<OperationProgress>? progress = null, CancellationToken ct = default)
+        => RunSequentialAsync(Descriptors.StopOrder, "全部停止中", "已停止", null, async id =>
+        {
+            await StopAsync(id, progress, ct);
+            return null;
+        }, ct);
+
+    /// <summary>全部启停共用逐个执行：skipIds 静默跳过，action 返回非空字符串表示该项失败原因。</summary>
+    private async Task<IReadOnlyList<(string Id, bool Ok, string Message)>> RunSequentialAsync(
+        IReadOnlyList<string> order,
+        string logPrefix,
+        string okMessage,
+        IReadOnlyCollection<string>? skipIds,
+        Func<string, Task<string?>> action,
+        CancellationToken ct)
     {
         var results = new List<(string, bool, string)>();
         try
         {
             ct.ThrowIfCancellationRequested();
-            foreach (var id in Descriptors.StartOrder)
+            foreach (var id in order)
             {
                 ct.ThrowIfCancellationRequested();
                 if (skipIds is not null && skipIds.Contains(id, StringComparer.OrdinalIgnoreCase)) continue;
                 var d = Descriptors.ById(id)!;
-                if (!File.Exists(d.ExePath(_root)))
-                {
-                    results.Add((id, false, "未安装"));
-                    continue;
-                }
                 try
                 {
-                    await StartAsync(id, progress, ct);
-                    results.Add((id, true, "已启动"));
+                    var failure = await action(id);
+                    results.Add(failure is null ? (id, true, okMessage) : (id, false, failure));
+                    if (failure is not null) _log.Warn($"{logPrefix} {d.Name} 失败：{failure}");
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
                     results.Add((id, false, ex.Message));
-                    _log.Warn($"全部启动中 {d.Name} 失败：{ex.Message}");
+                    _log.Warn($"{logPrefix} {d.Name} 失败：{ex.Message}");
                 }
             }
             return results;
         }
         finally
         {
-            Refresh();
-        }
-    }
-
-    public async Task<IReadOnlyList<(string Id, bool Ok, string Message)>> StopAllAsync(
-        IProgress<OperationProgress>? progress = null, CancellationToken ct = default)
-    {
-        var results = new List<(string, bool, string)>();
-        try
-        {
-            ct.ThrowIfCancellationRequested();
-            foreach (var id in Descriptors.StopOrder)
-            {
-                ct.ThrowIfCancellationRequested();
-                var d = Descriptors.ById(id)!;
-                try
-                {
-                    await StopAsync(id, progress, ct);
-                    results.Add((id, true, "已停止"));
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
-                {
-                    results.Add((id, false, ex.Message));
-                    _log.Warn($"全部停止中 {d.Name} 失败：{ex.Message}");
-                }
-            }
-            return results;
-        }
-        finally
-        {
-            Refresh();
+            RefreshQuietly();
         }
     }
 
@@ -1013,15 +1187,34 @@ public sealed class Supervisor
         return text.Length == 0 ? "（没有找到日志文件）" : text;
     }
 
+    /// <summary>有界尾读：只读文件尾部窗口（256KB），数百 MB 的日志也不会全量载入内存。</summary>
     private static string ReadTailLines(string path, int lines)
     {
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length == 0) return "";
+            const long windowBytes = 256 * 1024;
+            var seekPos = Math.Max(0, fs.Length - windowBytes);
+            var partialFirstLine = false;
+            if (seekPos > 0)
+            {
+                fs.Seek(seekPos - 1, SeekOrigin.Begin);
+                partialFirstLine = fs.ReadByte() != '\n';
+                fs.Seek(seekPos, SeekOrigin.Begin);
+            }
             using var reader = new StreamReader(fs, Encoding.UTF8);
+            var firstPartial = partialFirstLine ? reader.ReadLine() : null;
             var all = new List<string>();
             string? line;
             while ((line = reader.ReadLine()) is not null) all.Add(line);
+            // 窗口首行是被截断的旧行：行数还不够时把它（尾部截断）补在最前；
+            // 若整个窗口只有这一行（如单个超长行日志），返回其尾部而不是空字符串。
+            if (firstPartial is not null && all.Count < lines)
+            {
+                var clipped = firstPartial.Length > 8192 ? firstPartial[^8192..] : firstPartial;
+                if (clipped.Length > 0) all.Insert(0, clipped);
+            }
             return string.Join(Environment.NewLine, all.TakeLast(lines));
         }
         catch { return ""; }

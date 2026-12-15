@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("MiddlewareConsole.Tests")]
+
 namespace MiddlewareConsole.Core;
 
 /// <summary>快速读取本机 TCP 监听端口与 PID（iphlpapi GetExtendedTcpTable）。</summary>
@@ -17,37 +19,98 @@ public static class TcpTable
         public uint OwningPid;
     }
 
+    // 注：本机 Windows 上 AF_INET6 + OWNER_PID_ALL 返回 ERROR_INVALID_PARAMETER，
+    // 仅 OWNER_MODULE_CONNECTIONS 变长行可用；下方仅在行宽可整除推导时按 PID 行布局解析，否则跳过 IPv6。
+
     [DllImport("iphlpapi.dll", SetLastError = true)]
     private static extern uint GetExtendedTcpTable(IntPtr pTcpTable, ref int pdwSize, bool bOrder, int ulAf, int tableClass, uint reserved);
 
-    /// <summary>返回端口 -> 监听 PID。</summary>
+    private const uint ErrorInsufficientBuffer = 122;
+    private const uint TcpStateListen = 2;
+
+    private static int SwapPort(uint networkOrderPort) =>
+        ((int)(networkOrderPort & 0xFF) << 8) | (int)((networkOrderPort >> 8) & 0xFF);
+
+    /// <summary>返回端口 -> 监听 PID。两次调用间表增长时按新尺寸重试，避免拿到空表。</summary>
     public static Dictionary<int, int> GetListeners()
     {
         var result = new Dictionary<int, int>();
-        var size = 0;
-        GetExtendedTcpTable(IntPtr.Zero, ref size, false, 2, 3, 0);
-        if (size <= 0) return result;
-        var buffer = Marshal.AllocHGlobal(size);
-        try
-        {
-            var ret = GetExtendedTcpTable(buffer, ref size, false, 2, 3, 0);
-            if (ret != 0) return result;
-            var count = Marshal.ReadInt32(buffer);
-            var rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
-            var row = IntPtr.Add(buffer, 4);
-            for (var i = 0; i < count; i++)
-            {
-                var entry = Marshal.PtrToStructure<MibTcpRowOwnerPid>(row);
-                if (entry.State == 2) // MIB_TCP_STATE_LISTEN
-                {
-                    var port = ((int)(entry.LocalPort & 0xFF) << 8) | (int)((entry.LocalPort >> 8) & 0xFF);
-                    if (port > 0) result[port] = (int)entry.OwningPid;
-                }
-                row = IntPtr.Add(row, rowSize);
-            }
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
+        FillListenersV4(result);
+        FillListenersV6(result);
         return result;
+    }
+
+    private static void FillListenersV4(Dictionary<int, int> result)
+    {
+        var rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var size = 0;
+            GetExtendedTcpTable(IntPtr.Zero, ref size, false, 2, 3, 0);
+            if (size <= 0) return;
+            var buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                var ret = GetExtendedTcpTable(buffer, ref size, false, 2, 3, 0);
+                if (ret == ErrorInsufficientBuffer) continue;
+                if (ret != 0) return;
+                var count = Marshal.ReadInt32(buffer);
+                if (count < 0 || 4L + (long)count * rowSize > size) return;
+                var row = IntPtr.Add(buffer, 4);
+                for (var i = 0; i < count; i++)
+                {
+                    var entry = Marshal.PtrToStructure<MibTcpRowOwnerPid>(row);
+                    if (entry.State == TcpStateListen)
+                    {
+                        var port = SwapPort(entry.LocalPort);
+                        if (port > 0) result[port] = (int)entry.OwningPid;
+                    }
+                    row = IntPtr.Add(row, rowSize);
+                }
+                return;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+    }
+
+    /// <summary>
+    /// IPv6：仅当 (总长-表头) 能被行数整除且推导出 PID 行布局（行宽≥48 且恰 48）时解析；
+    /// 本机返回的是变长模块连接行，整除不成立则跳过——宁可漏检 IPv6 监听也不能误报端口归属。
+    /// </summary>
+    private static void FillListenersV6(Dictionary<int, int> result)
+    {
+        const int pidRowSize = 48;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var size = 0;
+            if (GetExtendedTcpTable(IntPtr.Zero, ref size, false, 23, 3, 0) == ErrorInsufficientBuffer && size <= 0) return;
+            if (size <= 4) return;
+            var buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                var ret = GetExtendedTcpTable(buffer, ref size, false, 23, 3, 0);
+                if (ret == ErrorInsufficientBuffer) continue;
+                if (ret != 0) return;
+                var count = Marshal.ReadInt32(buffer);
+                if (count <= 0 || (size - 4) % count != 0) return;
+                var rowSize = (size - 4) / count;
+                if (rowSize != pidRowSize) return;
+                var row = IntPtr.Add(buffer, 4);
+                for (var i = 0; i < count; i++)
+                {
+                    var state = (uint)Marshal.ReadInt32(row);
+                    if (state == TcpStateListen)
+                    {
+                        var port = SwapPort((uint)Marshal.ReadInt32(IntPtr.Add(row, 20)));
+                        var pid = Marshal.ReadInt32(IntPtr.Add(row, 44));
+                        if (port > 0 && !result.ContainsKey(port)) result[port] = pid;
+                    }
+                    row = IntPtr.Add(row, rowSize);
+                }
+                return;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
     }
 
     public static int? PortOwner(int port) =>
@@ -82,18 +145,20 @@ public static class Proc
         using var proc = new Process { StartInfo = psi };
         var outTask = null as Task<string>;
         var errTask = null as Task<string>;
+        // 超时令牌必须同时约束输出读取：子进程派生的孙进程继承了 stdout 管道时，
+        // 只等进程退出不绑令牌读取会一直挂到调用方取消为止。
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeoutMs);
         try
         {
             proc.Start();
-            outTask = proc.StandardOutput.ReadToEndAsync(ct);
-            errTask = proc.StandardError.ReadToEndAsync(ct);
+            outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
         }
         catch (Exception ex)
         {
             return (null, ex.Message);
         }
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(timeoutMs);
         try
         {
             await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
@@ -101,6 +166,13 @@ public static class Proc
         catch (OperationCanceledException)
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            // 杀后有限等待进程真退出，调用方才能假设子进程已不在。
+            try
+            {
+                using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await proc.WaitForExitAsync(grace.Token).ConfigureAwait(false);
+            }
+            catch { }
             return (null, await SafeRead(outTask) + await SafeRead(errTask));
         }
         var output = await SafeRead(outTask) + await SafeRead(errTask);
@@ -110,7 +182,13 @@ public static class Proc
     private static async Task<string> SafeRead(Task<string>? t)
     {
         if (t is null) return "";
-        try { return await t; } catch { return ""; }
+        try
+        {
+            // 进程已退出但管道被孙进程占有时给有限宽限，超时返回已读到的部分（放弃剩余）。
+            var done = await Task.WhenAny(t, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+            return done == t ? await t.ConfigureAwait(false) : "";
+        }
+        catch { return ""; }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -152,11 +230,84 @@ public static class Proc
     /// 隐藏、脱离、且不继承任何句柄地启动组件。
     /// bInheritHandles=false 很关键：否则 CLI 的输出重定向文件会被 mysqld 等长驻进程继承并锁住。
     /// </summary>
+    /// <summary>进程工具单一真源（Supervisor/Provisioner 共用，避免三份拷贝行为漂移）。</summary>
+    public static bool IsAlive(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch { return false; }
+    }
+
+    public static string? PathOf(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return p.MainModule?.FileName;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>本根目录（可含遗留根）下该组件的全部自有进程 PID（按进程名枚举 + 路径归属）。</summary>
+    public static List<int> FindOwnedPids(ComponentDescriptor d, RootContext root, string? legacyRootPath = null)
+    {
+        var result = new List<int>();
+        foreach (var name in d.ProcessNames.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    var path = p.MainModule?.FileName;
+                    if (string.IsNullOrEmpty(path)) continue;
+                    if (!Supervisor.IsOurProcess(d, root, legacyRootPath, path, p.ProcessName, false)) continue;
+                    result.Add(p.Id);
+                }
+                catch { /* 进程已退出或无权限读取模块路径 */ }
+                finally { p.Dispose(); }
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Windows 命令行参数引用：空格/引号时加引号，尾随与引号前反斜杠按 CRT 规则翻倍/转义。</summary>
+    public static string QuoteArg(string arg, bool forceQuote = false)
+    {
+        if (!forceQuote && arg.Length > 0 && !arg.Any(c => c is ' ' or '\t' or '"'))
+            return arg;
+        var sb = new System.Text.StringBuilder();
+        sb.Append('"');
+        // 反斜杠先累积不输出：遇到普通字符时原样补回，遇到引号时按 CRT 规则翻倍再转义引号，
+        // 结尾反斜杠翻倍避免把闭合引号转义掉。
+        var backslashes = 0;
+        foreach (var ch in arg)
+        {
+            if (ch == '\\') { backslashes++; continue; }
+            if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+            }
+            else
+            {
+                sb.Append('\\', backslashes);
+                sb.Append(ch);
+            }
+            backslashes = 0;
+        }
+        sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+
     public static int StartDetached(string fileName, IReadOnlyList<string> args, string? workingDirectory = null)
     {
         var cmdLine = new System.Text.StringBuilder();
-        cmdLine.Append('"').Append(fileName).Append('"');
-        foreach (var a in args) cmdLine.Append(' ').Append('"').Append(a.Replace("\"", "\\\"")).Append('"');
+        cmdLine.Append(QuoteArg(fileName, forceQuote: true));
+        foreach (var a in args) cmdLine.Append(' ').Append(QuoteArg(a, forceQuote: true));
         var si = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
         if (!CreateProcessW(null, cmdLine.ToString(), IntPtr.Zero, IntPtr.Zero, false,
                 CreateNoWindow | CreateUnicodeEnvironment, IntPtr.Zero, workingDirectory, ref si, out var pi))

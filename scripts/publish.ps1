@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Build MiddlewareConsole and produce a distributable zip (exe + app\catalog.json).
 .EXAMPLE
@@ -30,12 +30,17 @@ try {
 
     # Run status once so the app seeds app\catalog.json next to the exe.
     # Redirect output to make Start-Process -Wait really wait for this WinExe.
-    $seedOut = Join-Path $env:TEMP "dbdev-seed.out"
-    $seedErr = Join-Path $env:TEMP "dbdev-seed.err"
-    Remove-Item -Force $seedOut, $seedErr -ErrorAction SilentlyContinue
-    Start-Process -FilePath $exe -ArgumentList 'status' -Wait -WindowStyle Hidden `
-        -RedirectStandardOutput $seedOut -RedirectStandardError $seedErr
-    Remove-Item -Force $seedOut, $seedErr -ErrorAction SilentlyContinue
+    # GUID temp names: parallel publish runs must not clobber each other's redirect files.
+    $seedOut = Join-Path $env:TEMP ("mwconsole-seed-" + [System.Guid]::NewGuid().ToString("N") + ".out")
+    $seedErr = Join-Path $env:TEMP ("mwconsole-seed-" + [System.Guid]::NewGuid().ToString("N") + ".err")
+    try {
+        $seedProc = Start-Process -FilePath $exe -ArgumentList 'status' -Wait -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput $seedOut -RedirectStandardError $seedErr
+        if ($seedProc.ExitCode -ne 0) { throw "seed status run failed with exit code $($seedProc.ExitCode)" }
+    }
+    finally {
+        Remove-Item -Force $seedOut, $seedErr -ErrorAction SilentlyContinue
+    }
 
     $catalog = Join-Path $publishDir "app\catalog.json"
     if (-not (Test-Path $catalog)) { throw "failed to seed app\catalog.json" }
