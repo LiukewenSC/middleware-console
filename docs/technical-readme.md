@@ -34,19 +34,15 @@ middleware-console\
 ```powershell
 dotnet build middleware-console.slnx
 dotnet test  middleware-console.slnx
-
-# 产出 artifacts\dist（exe + app\catalog.json）和 artifacts\MiddlewareConsole-<version>-win-x64.zip
-powershell -ExecutionPolicy Bypass -File scripts\publish.ps1 -Version 1.0.0
 ```
+
+最省事的发布构建是双击仓库根目录的 `build-all.cmd`（内部转调 `scripts\build-all.ps1`，额外参数原样透传，如 `build-all.cmd -SkipBundledDownloads`，无需再手敲 PowerShell 长命令；版本号默认取最近 git 标签，取不到回退 `1.0.0`）。只需要绿色版单包时，底层 `scripts\publish.ps1` 产出 `artifacts\dist`（exe + app\catalog.json）和 `artifacts\MiddlewareConsole-<version>-win-x64.zip`，同样可传 `-Version` 覆盖。
 
 发布为 .NET 10 单文件自包含 exe（win-x64，非裁剪，约 123MB），目标机不需要预装 .NET 运行时。
 
 ### 一键构建 4 个分发版本
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1 -Version 1.0.0
-# 可选参数：-SkipBundledDownloads（不预下载组件包）、-SkipInstaller（不构建安装版）、-MakensisPath <makensis.exe>
-```
+双击根目录 `build-all.cmd` 即可（可选参数经它透传给 `scripts\build-all.ps1`）：`-SkipBundledDownloads`（不预下载组件包）、`-SkipInstaller`（不构建安装版）、`-MakensisPath <makensis.exe>`，也可用 `-Version` 覆盖版本号。
 
 产物在 `artifacts\build\<Version>\`，并附 `SHA256SUMS.txt`：
 
